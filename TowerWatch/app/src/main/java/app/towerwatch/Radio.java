@@ -44,6 +44,11 @@ final class Radio {
         String servingPlmn = "";
         String servingId = "";
         int servingDbm = CellInfo.UNAVAILABLE;
+        /** Serving tower identity for the known-towers check; valid only when servingKnown. */
+        boolean servingKnown;
+        int servingGen;
+        long servingArea = -1;
+        long servingCell = -1;
         final List<String> strong2g = new ArrayList<>();
         boolean phonePermission;
         boolean locationPermission;
@@ -92,8 +97,13 @@ final class Radio {
         }
     }
 
-    @SuppressLint("MissingPermission") // Each call below is guarded by an explicit permission check.
     static Snapshot read(Context c) {
+        return read(c, null);
+    }
+
+    /** As {@link #read(Context)}, using a freshly scanned cell list when one is given. */
+    @SuppressLint("MissingPermission") // Each call below is guarded by an explicit permission check.
+    static Snapshot read(Context c, List<CellInfo> fresh) {
         Snapshot s = new Snapshot();
         TelephonyManager tm = c.getSystemService(TelephonyManager.class);
         LocationManager lm = c.getSystemService(LocationManager.class);
@@ -122,7 +132,7 @@ final class Radio {
 
         if (s.locationPermission) {
             try {
-                List<CellInfo> cells = tm.getAllCellInfo();
+                List<CellInfo> cells = fresh != null ? fresh : tm.getAllCellInfo();
                 if (cells != null) {
                     for (CellInfo ci : cells) readCell(ci, s);
                 }
@@ -139,6 +149,9 @@ final class Radio {
         String id;
         int dbm;
         boolean known; // The modem gave a real cell identity, not a placeholder.
+        int gen;
+        long area;
+        long cell;
         if (ci instanceof CellInfoGsm) {
             CellIdentityGsm g = ((CellInfoGsm) ci).getCellIdentity();
             rat = "2G GSM";
@@ -146,6 +159,9 @@ final class Radio {
             id = "LAC " + val(g.getLac()) + " CID " + val(g.getCid()) + " ARFCN " + val(g.getArfcn());
             dbm = ((CellInfoGsm) ci).getCellSignalStrength().getDbm();
             known = realId(g.getLac()) && realId(g.getCid());
+            gen = 2;
+            area = g.getLac();
+            cell = g.getCid();
         } else if (ci instanceof CellInfoWcdma) {
             CellIdentityWcdma w = ((CellInfoWcdma) ci).getCellIdentity();
             rat = "3G WCDMA";
@@ -153,6 +169,9 @@ final class Radio {
             id = "LAC " + val(w.getLac()) + " CID " + val(w.getCid());
             dbm = ((CellInfoWcdma) ci).getCellSignalStrength().getDbm();
             known = realId(w.getLac()) && realId(w.getCid());
+            gen = 3;
+            area = w.getLac();
+            cell = w.getCid();
         } else if (ci instanceof CellInfoLte) {
             CellIdentityLte l = ((CellInfoLte) ci).getCellIdentity();
             rat = "4G LTE";
@@ -160,7 +179,10 @@ final class Radio {
             id = "TAC " + val(l.getTac()) + " CI " + val(l.getCi()) + " PCI " + val(l.getPci())
                     + " EARFCN " + val(l.getEarfcn());
             dbm = ((CellInfoLte) ci).getCellSignalStrength().getDbm();
-            known = realId(l.getCi());
+            known = realId(l.getCi()) && realId(l.getTac());
+            gen = 4;
+            area = l.getTac();
+            cell = l.getCi();
         } else if (ci instanceof CellInfoNr) {
             CellIdentityNr n = (CellIdentityNr) ((CellInfoNr) ci).getCellIdentity();
             rat = "5G NR";
@@ -168,7 +190,10 @@ final class Radio {
             id = "TAC " + val(n.getTac()) + " NCI " + (n.getNci() == CellInfo.UNAVAILABLE_LONG ? "?" : n.getNci())
                     + " PCI " + val(n.getPci());
             dbm = ((CellInfoNr) ci).getCellSignalStrength().getDbm();
-            known = n.getNci() != CellInfo.UNAVAILABLE_LONG && n.getNci() > 0;
+            known = n.getNci() != CellInfo.UNAVAILABLE_LONG && n.getNci() > 0 && realId(n.getTac());
+            gen = 5;
+            area = n.getTac();
+            cell = n.getNci();
         } else {
             return;
         }
@@ -186,6 +211,10 @@ final class Radio {
                 s.servingPlmn = plmn;
                 s.servingId = id;
                 s.servingDbm = dbm;
+                s.servingKnown = known && plmn.length() >= 5;
+                s.servingGen = gen;
+                s.servingArea = area;
+                s.servingCell = cell;
             }
         } else if (ci instanceof CellInfoGsm && known && plausibleDbm && dbm > STRONG_2G_DBM) {
             s.strong2g.add((plmn.isEmpty() ? "unknown network" : Plmn.pretty(plmn)) + " " + id + " " + dbm + " dBm");
@@ -193,11 +222,17 @@ final class Radio {
     }
 
     /** Last known position, for the incident log. Empty if unknown. */
-    @SuppressLint("MissingPermission") // Guarded by the permission check.
     static String lastLocation(Context c) {
-        if (!granted(c, Manifest.permission.ACCESS_FINE_LOCATION)) return "";
+        Location l = lastKnown(c);
+        return l == null ? "" : formatLocation(l);
+    }
+
+    /** Newest last-known fix from any enabled provider, or null. */
+    @SuppressLint("MissingPermission") // Guarded by the permission check.
+    static Location lastKnown(Context c) {
+        if (!granted(c, Manifest.permission.ACCESS_FINE_LOCATION)) return null;
         LocationManager lm = c.getSystemService(LocationManager.class);
-        if (lm == null) return "";
+        if (lm == null) return null;
         Location best = null;
         for (String provider : lm.getProviders(true)) {
             try {
@@ -209,7 +244,7 @@ final class Radio {
                 // Try the next provider.
             }
         }
-        return best == null ? "" : formatLocation(best);
+        return best;
     }
 
     static String formatLocation(Location l) {

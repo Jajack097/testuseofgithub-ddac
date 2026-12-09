@@ -27,7 +27,6 @@ import android.widget.Toast;
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
 import java.util.Set;
 
 public class MainActivity extends Activity {
@@ -44,7 +43,7 @@ public class MainActivity extends Activity {
     private TextView log;
     private Button startStop;
     private EditText allowedInput;
-    private TextView noSimInfo;
+    private TextView towerInfo;
     private String pendingAction;
 
     private final Runnable tick = new Runnable() {
@@ -151,29 +150,32 @@ public class MainActivity extends Activity {
         cbSms.setOnCheckedChangeListener((b, on) -> Prefs.setSmsBurst(this, on));
         root.addView(cbSms);
 
-        root.addView(header("Without a working SIM (experimental)"));
-        root.addView(text("The phone learns which operator it normally listens to without a SIM (about 10 minutes "
-                + "in one network), then alerts if it switches to a different operator for 15 seconds or more. "
-                + "Changing towers within the same operator is ignored.", 13));
-        CheckBox cbNoSim = new CheckBox(this);
-        cbNoSim.setText("Vibrate when the phone switches to a different network operator");
-        cbNoSim.setChecked(Prefs.noSimAlert(this));
-        cbNoSim.setOnCheckedChangeListener((b, on) -> Prefs.setNoSimAlert(this, on));
-        root.addView(cbNoSim);
-        CheckBox cbNoSimSound = new CheckBox(this);
-        cbNoSimSound.setText("Also play the alarm sound");
-        cbNoSimSound.setChecked(Prefs.noSimSound(this));
-        cbNoSimSound.setOnCheckedChangeListener((b, on) -> Prefs.setNoSimSound(this, on));
-        root.addView(cbNoSimSound);
-        noSimInfo = text("", 13);
-        noSimInfo.setTypeface(Typeface.MONOSPACE);
-        root.addView(noSimInfo);
-        root.addView(button("Reset learned networks", v -> {
-            Prefs.resetNoSim(this);
+        root.addView(header("Unfamiliar tower alert (experimental)"));
+        root.addView(text("Tower Watch remembers every tower the phone uses. Once you have stayed in one place for "
+                + "5 minutes (a shop, home), it alerts if the phone switches to a tower it has never seen, in an "
+                + "area code that operator has not used around you. Fake towers look like this. New towers while "
+                + "you travel are normal and are just remembered. Works with or without a SIM; alerts start after "
+                + "an hour of learning.", 13));
+        CheckBox cbUnfamiliar = new CheckBox(this);
+        cbUnfamiliar.setText("Vibrate on an unfamiliar tower");
+        cbUnfamiliar.setChecked(Prefs.unfamiliarAlert(this));
+        cbUnfamiliar.setOnCheckedChangeListener((b, on) -> Prefs.setUnfamiliarAlert(this, on));
+        root.addView(cbUnfamiliar);
+        CheckBox cbUnfamiliarSound = new CheckBox(this);
+        cbUnfamiliarSound.setText("Also play the alarm sound");
+        cbUnfamiliarSound.setChecked(Prefs.unfamiliarSound(this));
+        cbUnfamiliarSound.setOnCheckedChangeListener((b, on) -> Prefs.setUnfamiliarSound(this, on));
+        root.addView(cbUnfamiliarSound);
+        towerInfo = text("", 13);
+        towerInfo.setTypeface(Typeface.MONOSPACE);
+        root.addView(towerInfo);
+        root.addView(button("Forget known towers", v -> {
             if (MonitorService.running) {
-                startService(new Intent(this, MonitorService.class).setAction(MonitorService.ACTION_RESET_NOSIM));
+                startService(new Intent(this, MonitorService.class).setAction(MonitorService.ACTION_FORGET_TOWERS));
+            } else {
+                MonitorService.forgetSavedTowers(this);
             }
-            toast("Learning the normal network again.");
+            toast("Known towers forgotten. Learning again.");
             refresh();
         }));
 
@@ -226,8 +228,8 @@ public class MainActivity extends Activity {
         if (!s.locationOn) w.add("• Location is off. Android hides cell tower details unless Location is on.");
         if (!s.hasSim) {
             w.add("• No SIM: the main alarms are paused. Without a SIM the phone only listens to towers for "
-                    + "emergency calls (often on 2G), which is normal. Insert a working SIM for full checks, or "
-                    + "turn on the experimental no-SIM alert below.");
+                    + "emergency calls (often on 2G), which is normal. Insert a working SIM for full checks; the "
+                    + "unfamiliar tower alert below still works.");
         } else if (!s.inService()) {
             w.add("• The network has not accepted this SIM (expired, deactivated or no signal), so the phone "
                     + "has emergency service only. Alarms are paused until it registers.");
@@ -239,19 +241,8 @@ public class MainActivity extends Activity {
         warnings.setText(String.join("\n", w));
         warnings.setVisibility(w.isEmpty() ? View.GONE : View.VISIBLE);
 
-        Map<String, Long> learnedMap = Prefs.noSimLearned(this);
-        String learned = NoSimWatch.learned(learnedMap);
-        Set<String> marked = Prefs.noSimMarkedNormal(this);
-        StringBuilder ns = new StringBuilder();
-        if (learned != null) {
-            ns.append("Normal network: ").append(Plmn.pretty(learned)).append(" (learned)");
-        } else {
-            long min = NoSimWatch.progressMs(learnedMap) / 60_000;
-            ns.append("Learning the normal network: ").append(min).append(" of ")
-                    .append(NoSimWatch.LEARN_MS / 60_000).append(" minutes");
-        }
-        if (!marked.isEmpty()) ns.append("\nMarked normal: ").append(Plmn.join(marked));
-        noSimInfo.setText(ns.toString());
+        String ts = MonitorService.towerStatus;
+        towerInfo.setText(MonitorService.running && !ts.isEmpty() ? ts : "Start monitoring to see known towers.");
 
         startStop.setText(MonitorService.running ? "Stop monitoring" : "Start monitoring");
 

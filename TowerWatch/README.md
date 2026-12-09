@@ -17,22 +17,30 @@ listens to nearby towers for emergency calls, often on a real 2G tower, which is
 normal. In that state the app logs what it sees but does not sound alarms. A fake
 tower accepts the phone, so the phone still counts as registered when one catches it.
 
-### Experimental: without a working SIM
+### Experimental: unfamiliar tower alert (works without a SIM)
 
-Turn on **"Vibrate when the phone switches to a different network operator"**.
-The app learns which operator the phone normally listens to without a SIM
-(after about 10 minutes on one network) and then vibrates if the phone stays on
-a **different operator's** network for 15 seconds or more, as when the bakery's
-fake tower showed "Maxis MY". Changing towers within the same operator is
-ignored. Tap **This is normal** on the notification to stop alerts for a network
-that really is normal where you are, or **Reset learned networks** to start over.
+Real towers keep the same identity every time: operator code, area code and cell
+ID. Tower Watch remembers every tower the phone uses. A fake tower shows up as
+one it has **never seen**, usually with an **area code** the operator does not
+use nearby, since a new area code is what makes phones register with it.
 
-It cannot catch a fake tower that copies your normal operator's code, and it
-works best when the phone stays in one place.
+Once you have stayed in one place for **5 minutes** (location within about
+250 m), the app vibrates if the phone switches to a never-seen tower in a
+never-seen area code for 15 seconds or more. A never-seen tower in a known area
+code is only logged. While you travel, new towers are normal and are just
+remembered. Alerts start after an hour of learning. A tower that alerted comes
+back as "suspicious" if it is seen again; tap **This is normal** on the
+notification to trust it. **Forget known towers** starts over.
+
+This works with or without a SIM, but it needs Location to tell whether you are
+staying still, and it cannot catch a fake tower that copies a tower already
+known. Tower Watch asks the modem for a fresh scan every 10 seconds, also with
+the screen off.
 
 ### Log
 
-Every tower change is logged with the phone's location, and a **"Still
+Every tower change is logged with the phone's location (and `[new tower]` or
+`[new tower, new area code]` when it is new), and a **"Still
 watching"** line with the battery level is written every 30 minutes, so the log
 shows that monitoring kept running with the screen off.
 

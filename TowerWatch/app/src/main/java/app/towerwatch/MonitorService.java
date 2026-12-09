@@ -38,6 +38,11 @@ import android.telephony.SmsMessage;
 import android.telephony.TelephonyCallback;
 import android.telephony.TelephonyManager;
 
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileReader;
+import java.io.FileWriter;
+import java.io.IOException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -56,28 +61,32 @@ public class MonitorService extends Service {
     static final String ACTION_SILENCE = "app.towerwatch.SILENCE";
     static final String ACTION_TEST = "app.towerwatch.TEST";
     static final String ACTION_MARK_NORMAL = "app.towerwatch.MARK_NORMAL";
-    static final String ACTION_RESET_NOSIM = "app.towerwatch.RESET_NOSIM";
-    private static final String EXTRA_PLMN = "plmn";
+    static final String ACTION_FORGET_TOWERS = "app.towerwatch.FORGET_TOWERS";
+    private static final String EXTRA_TOWER = "tower";
+    private static final String TOWER_FILE = "towers.tsv";
 
     private static final String CH_STATUS = "status";
     private static final String CH_ALERT = "alerts";
-    private static final String CH_NOSIM = "nosim";
+    private static final String CH_UNFAMILIAR = "unfamiliar";
     private static final int NOTIF_STATUS = 1;
     private static final int NOTIF_ALERT = 2;
     private static final int NOTIF_RESUME = 3;
-    private static final int NOTIF_NOSIM = 4;
+    private static final int NOTIF_UNFAMILIAR = 4;
 
-    private static final long POLL_MS = 5_000;
+    /** How often a fresh tower scan is requested, screen on or off. */
+    private static final long POLL_MS = 10_000;
     private static final long SOUND_MS = 30_000;
     private static final long SMS_WINDOW_MS = 3 * 60_000;
     private static final int SMS_BURST = 3;
     private static final long NEIGHBOUR_REPEAT_MS = 60 * 60_000;
     private static final long HEARTBEAT_MS = 30 * 60_000;
-    private static final long SAVE_LEARNED_MS = 60_000;
+    private static final long SAVE_BOOK_MS = 2 * 60_000;
+    private static final long MAX_LEARN_STEP_MS = 60_000;
     private static final long LOCATION_INTERVAL_MS = 60_000;
-    private static final float LOCATION_MIN_METRES = 25f;
 
     static volatile boolean running;
+    /** Summary of the known-towers check for the main screen. */
+    static volatile String towerStatus = "";
 
     private Handler handler;
     private TelephonyManager tm;
@@ -87,9 +96,13 @@ public class MonitorService extends Service {
     private Ringtone ringtone;
 
     private String lastSignature = "";
-    private final NoSimWatch noSim = new NoSimWatch();
-    private String lastLearned;
-    private long lastLearnedSave;
+    private TowerBook book;
+    private final Stillness stillness = new Stillness();
+    private final UnfamiliarRule rule = new UnfamiliarRule();
+    private String towerKey;
+    private TowerBook.Sighting sighting;
+    private long lastLearnTick = -1;
+    private long lastBookSave;
     private long lastHeartbeat;
     private LocationListener locationListener;
     private final Set<String> activeAlerts = new HashSet<>();
@@ -101,7 +114,7 @@ public class MonitorService extends Service {
     private final Runnable poll = new Runnable() {
         @Override
         public void run() {
-            check();
+            refreshCells();
             handler.postDelayed(this, POLL_MS);
         }
     };
@@ -125,24 +138,26 @@ public class MonitorService extends Service {
         }
         // Handled before going to the foreground: these only change settings.
         if (ACTION_MARK_NORMAL.equals(action)) {
-            String plmn = intent.getStringExtra(EXTRA_PLMN);
-            if (plmn != null) {
-                Prefs.addNoSimMarkedNormal(this, plmn);
-                EventLog.add(this, "INFO", Plmn.pretty(plmn) + " marked as normal: no more no-SIM alerts for it.");
+            String key = intent.getStringExtra(EXTRA_TOWER);
+            if (key != null) {
+                book().setFlag(key, TowerBook.TRUSTED);
+                saveBook();
+                EventLog.add(this, "INFO", "Tower " + describeKey(key) + " marked as normal: no more alerts for it.");
             }
             stopSound();
             NotificationManager nm = getSystemService(NotificationManager.class);
-            if (nm != null) nm.cancel(NOTIF_NOSIM);
+            if (nm != null) nm.cancel(NOTIF_UNFAMILIAR);
             if (!running) {
                 stopSelf();
                 return START_NOT_STICKY;
             }
             return START_STICKY;
         }
-        if (ACTION_RESET_NOSIM.equals(action)) {
-            noSim.reset();
-            lastLearned = null;
-            EventLog.add(this, "INFO", "No-SIM learning reset: learning the normal network again.");
+        if (ACTION_FORGET_TOWERS.equals(action)) {
+            book().clear();
+            saveBook();
+            towerKey = null;
+            EventLog.add(this, "INFO", "Known towers forgotten: learning again from scratch.");
             if (!running) {
                 stopSelf();
                 return START_NOT_STICKY;
@@ -173,7 +188,7 @@ public class MonitorService extends Service {
         boolean wasRunning = running;
         running = false;
         handler.removeCallbacksAndMessages(null);
-        if (wasRunning) Prefs.setNoSimLearned(this, noSim.snapshot());
+        if (book != null && book.isDirty()) saveBook();
         unregisterTelephony();
         if (smsReceiver != null) {
             unregisterReceiver(smsReceiver);
@@ -208,9 +223,8 @@ public class MonitorService extends Service {
         registerTelephony();
         registerSms();
         startLocationUpdates();
-        noSim.load(Prefs.noSimLearned(this));
-        lastLearned = noSim.learned();
-        lastLearnedSave = SystemClock.elapsedRealtime();
+        book();
+        lastBookSave = SystemClock.elapsedRealtime();
         lastHeartbeat = SystemClock.elapsedRealtime();
 
         Radio.Snapshot s = Radio.read(this);
@@ -248,12 +262,12 @@ public class MonitorService extends Service {
         PhoneStateListener l = new PhoneStateListener() {
             @Override
             public void onServiceStateChanged(ServiceState serviceState) {
-                check();
+                check(null);
             }
 
             @Override
             public void onCellInfoChanged(List<CellInfo> cellInfo) {
-                check();
+                check(cellInfo);
             }
         };
         tm.listen(l, PhoneStateListener.LISTEN_SERVICE_STATE | PhoneStateListener.LISTEN_CELL_INFO);
@@ -276,29 +290,75 @@ public class MonitorService extends Service {
             implements TelephonyCallback.ServiceStateListener, TelephonyCallback.CellInfoListener {
         @Override
         public void onServiceStateChanged(ServiceState serviceState) {
-            check();
+            check(null);
         }
 
         @Override
         public void onCellInfoChanged(List<CellInfo> cellInfo) {
-            check();
+            check(cellInfo);
         }
     }
 
+    /**
+     * Asks the modem for a fresh scan. Without this, Android hands out cached tower details that,
+     * with the screen off, were seen to change only every couple of minutes.
+     */
+    @SuppressLint("MissingPermission") // Guarded by the permission check.
+    private void refreshCells() {
+        if (tm != null && Radio.granted(this, Manifest.permission.ACCESS_FINE_LOCATION)) {
+            try {
+                tm.requestCellInfoUpdate(getMainExecutor(), new TelephonyManager.CellInfoCallback() {
+                    @Override
+                    public void onCellInfo(List<CellInfo> cells) {
+                        check(cells);
+                    }
+
+                    @Override
+                    public void onError(int errorCode, Throwable detail) {
+                        check(null);
+                    }
+                });
+                return;
+            } catch (SecurityException | IllegalStateException ignored) {
+                // Fall back to the cached details.
+            }
+        }
+        check(null);
+    }
+
     /** Reads the network and applies the rules. Runs on the main thread. */
-    private void check() {
+    private void check(List<CellInfo> fresh) {
         if (!running) return;
-        Radio.Snapshot s = Radio.read(this);
+        Radio.Snapshot s = Radio.read(this, fresh);
         Set<String> allowed = Prefs.allowedPlmns(this, s.simPlmn);
         String now = s.oneLine();
+
+        // Known towers: record a new visit when the serving tower changes.
+        String tag = "";
+        long t = SystemClock.elapsedRealtime();
+        String key = s.servingKnown ? TowerBook.towerKey(s.servingPlmn, s.servingGen, s.servingArea, s.servingCell) : null;
+        if (key != null && !key.equals(towerKey)) {
+            double[] ll = lastLatLon();
+            sighting = book().observe(s.servingPlmn, s.servingGen, s.servingArea, s.servingCell,
+                    System.currentTimeMillis(), ll[0], ll[1]);
+            if (sighting.newArea || sighting.newOperator) {
+                tag = " [new tower, new area code]";
+            } else if (sighting.newTower) {
+                tag = " [new tower]";
+            }
+        }
+        towerKey = key;
+        if (key != null && lastLearnTick >= 0) book().addLearned(Math.min(t - lastLearnTick, MAX_LEARN_STEP_MS));
+        lastLearnTick = t;
 
         String sig = s.signature();
         if (!sig.equals(lastSignature)) {
             lastSignature = sig;
             String where = Radio.lastLocation(this);
-            EventLog.add(this, "INFO", "Now on: " + now + (where.isEmpty() ? "" : " @ " + where));
+            EventLog.add(this, "INFO", "Now on: " + now + tag + (where.isEmpty() ? "" : " @ " + where));
             updateStatus(now);
         }
+        checkUnfamiliar(key, now, t);
 
         // Without a SIM, or with a SIM the network rejects (expired, deactivated), the phone only
         // "camps" on whatever tower it can hear for emergency calls, often a real 2G one. That is
@@ -327,62 +387,136 @@ public class MonitorService extends Service {
             setAlert("plmn", false, "", "", now);
         }
 
-        // Experimental: without a working SIM, watch for a switch to another operator's network.
-        if (working) {
-            noSim.clearTransient();
-        } else {
-            checkNoSim(s, now);
-        }
         heartbeat(now);
 
         // Not an alarm: unusually strong 2G cells nearby are worth noting for a report. Only with a
         // working SIM, since without one this modem reports placeholder signal values.
         if (working) {
-            long t = System.currentTimeMillis();
-            List<String> fresh = new ArrayList<>();
+            long wall = System.currentTimeMillis();
+            List<String> loud = new ArrayList<>();
             for (String n : s.strong2g) {
                 Long seen = seenNeighbours.get(n);
-                if (seen == null || t - seen > NEIGHBOUR_REPEAT_MS) {
-                    seenNeighbours.put(n, t);
-                    fresh.add(n);
+                if (seen == null || wall - seen > NEIGHBOUR_REPEAT_MS) {
+                    seenNeighbours.put(n, wall);
+                    loud.add(n);
                 }
             }
-            if (!fresh.isEmpty()) EventLog.add(this, "WARN", "Strong 2G cells nearby: " + String.join("; ", fresh));
+            if (!loud.isEmpty()) EventLog.add(this, "WARN", "Strong 2G cells nearby: " + String.join("; ", loud));
         }
         MainActivity.notifyChanged();
     }
 
-    private void checkNoSim(Radio.Snapshot s, String now) {
-        String plmn = !s.servingPlmn.isEmpty() ? s.servingPlmn : s.regPlmn;
-        long t = SystemClock.elapsedRealtime();
-        Set<String> extra = Prefs.noSimExtraNormal(this);
-        NoSimWatch.Event e = noSim.update(plmn, t, extra);
-
-        String learned = noSim.learned();
-        if (learned != null && !learned.equals(lastLearned)) {
-            lastLearned = learned;
-            EventLog.add(this, "INFO", "No SIM: learned the normal network: " + Plmn.pretty(learned) + ".");
-        }
-        if (t - lastLearnedSave >= SAVE_LEARNED_MS) {
-            lastLearnedSave = t;
-            Prefs.setNoSimLearned(this, noSim.snapshot());
-        }
-
-        if (e == NoSimWatch.Event.ALERT) {
-            Set<String> normal = noSim.normal(extra);
-            String detail = "Without a SIM this phone normally listens to " + Plmn.join(normal)
-                    + ", but it switched to " + Plmn.pretty(plmn) + ". This can be a fake tower. Now on: " + now;
-            if (Prefs.noSimAlert(this)) {
-                raiseNoSim(plmn, "Network changed to " + Plmn.pretty(plmn), detail);
+    /** Applies the unfamiliar-tower rule and keeps the known-tower book saved. */
+    private void checkUnfamiliar(String key, String now, long t) {
+        long still = stillness.stillForMs(t);
+        UnfamiliarRule.Event ev = rule.update(key, sighting, still, book().learnedMs(), t);
+        if (ev == UnfamiliarRule.Event.ALERT) {
+            boolean again = sighting.flag == TowerBook.SUSPECT;
+            book().setFlag(key, TowerBook.SUSPECT);
+            String title = again ? "Suspicious tower is back" : "Unfamiliar tower";
+            String detail = again
+                    ? "The phone is using tower " + describeKey(key) + " again, which raised an alert before."
+                    : "After " + (still / 60_000) + " min in one place, the phone switched to tower " + describeKey(key)
+                            + ": never seen before, in an area code " + operatorOf(key)
+                            + " has not used around you. Fake towers look like this.";
+            detail += " Now on: " + now;
+            if (Prefs.unfamiliarAlert(this)) {
+                raiseUnfamiliar(key, title, detail);
             } else {
-                EventLog.add(this, "WARN", "No SIM: network changed to " + Plmn.pretty(plmn)
-                        + " (experimental alert is off). " + detail);
+                EventLog.add(this, "WARN", title + " (alert is off). " + detail);
             }
-        } else if (e == NoSimWatch.Event.BACK_TO_NORMAL) {
-            EventLog.add(this, "INFO", "No SIM: back on the normal network " + Plmn.pretty(plmn) + ".");
-            NotificationManager nm = getSystemService(NotificationManager.class);
-            if (nm != null) nm.cancel(NOTIF_NOSIM);
+        } else if (ev == UnfamiliarRule.Event.NOTE) {
+            EventLog.add(this, "WARN", "New tower while staying in one place (known area code): " + describeKey(key) + ".");
         }
+
+        if (t - lastBookSave >= SAVE_BOOK_MS && book().isDirty()) {
+            lastBookSave = t;
+            saveBook();
+        }
+        towerStatus = towerSummary(key, still);
+    }
+
+    private String towerSummary(String key, long still) {
+        TowerBook b = book();
+        StringBuilder sb = new StringBuilder();
+        long learnedMin = b.learnedMs() / 60_000;
+        long warmMin = UnfamiliarRule.WARMUP_MS / 60_000;
+        sb.append("Known towers: ").append(b.size());
+        sb.append(learnedMin < warmMin ? " (learning " + learnedMin + " of " + warmMin + " min)" : "");
+        for (Map.Entry<String, Set<Long>> e : b.areasByOperator().entrySet()) {
+            sb.append("\n  ").append(Plmn.pretty(e.getKey())).append(" areas: ");
+            List<String> codes = new ArrayList<>();
+            for (Long a : e.getValue()) codes.add(String.valueOf(a));
+            sb.append(codes.size() > 8 ? String.join(", ", codes.subList(0, 8)) + " +" + (codes.size() - 8) : String.join(", ", codes));
+        }
+        sb.append("\nMovement:   ").append(still < 0 ? "unknown (no recent location)"
+                : still >= UnfamiliarRule.STILL_MS ? "still for " + still / 60_000 + " min" : "moving / just arrived");
+        if (key != null) {
+            TowerBook.Tower tw = b.get(key);
+            sb.append("\nThis tower: ").append(describeKey(key));
+            if (tw != null) {
+                sb.append(tw.flag == TowerBook.SUSPECT ? " — SUSPICIOUS" : tw.flag == TowerBook.TRUSTED ? " — marked normal" : "");
+                sb.append(", used ").append(tw.times).append(tw.times == 1 ? " time" : " times");
+            }
+        } else {
+            sb.append("\nThis tower: unknown");
+        }
+        return sb.toString();
+    }
+
+    /** "50212|2|2189|24871" -> "502-12 Maxis, 2G area 2189, cell 24871". */
+    static String describeKey(String key) {
+        String[] p = key.split("\\|");
+        if (p.length != 4) return key;
+        return Plmn.pretty(p[0]) + ", " + p[1] + "G area " + p[2] + ", cell " + p[3];
+    }
+
+    private static String operatorOf(String key) {
+        return Plmn.pretty(key.split("\\|")[0]);
+    }
+
+    private TowerBook book() {
+        if (book == null) book = loadBook(this);
+        return book;
+    }
+
+    static TowerBook loadBook(Context c) {
+        File f = new File(c.getFilesDir(), TOWER_FILE);
+        List<String> lines = new ArrayList<>();
+        if (f.exists()) {
+            try (BufferedReader r = new BufferedReader(new FileReader(f))) {
+                String l;
+                while ((l = r.readLine()) != null) lines.add(l);
+            } catch (IOException ignored) {
+                // Start with what was read.
+            }
+        }
+        return TowerBook.fromLines(lines);
+    }
+
+    private void saveBook() {
+        File tmp = new File(getFilesDir(), TOWER_FILE + ".tmp");
+        try (FileWriter w = new FileWriter(tmp, false)) {
+            for (String l : book().toLines()) {
+                w.write(l);
+                w.write('\n');
+            }
+        } catch (IOException e) {
+            return;
+        }
+        if (tmp.renameTo(new File(getFilesDir(), TOWER_FILE))) book().markSaved();
+    }
+
+    /** Deletes the saved towers while monitoring is off. */
+    static void forgetSavedTowers(Context c) {
+        //noinspection ResultOfMethodCallIgnored
+        new File(c.getFilesDir(), TOWER_FILE).delete();
+        towerStatus = "";
+    }
+
+    private double[] lastLatLon() {
+        Location l = Radio.lastKnown(this);
+        return l == null ? new double[] {Double.NaN, Double.NaN} : new double[] {l.getLatitude(), l.getLongitude()};
     }
 
     /** Writes a "still watching" line every 30 minutes, so the log proves monitoring kept running. */
@@ -396,7 +530,9 @@ public class MonitorService extends Service {
             int pct = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY);
             battery = " (battery " + pct + "%" + (bm.isCharging() ? ", charging" : "") + ")";
         }
-        EventLog.add(this, "INFO", "Still watching" + battery + ". Now on: " + now);
+        long still = stillness.stillForMs(t);
+        EventLog.add(this, "INFO", "Still watching" + battery + ", " + book().size() + " known towers, "
+                + (still < 0 ? "movement unknown" : "still for " + still / 60_000 + " min") + ". Now on: " + now);
     }
 
     /** Raises an alert when a condition starts, and logs when it clears. */
@@ -474,28 +610,28 @@ public class MonitorService extends Service {
         playSound();
     }
 
-    /** Experimental no-SIM alert: vibration and notification; sound only if the user turned it on. */
-    private void raiseNoSim(String plmn, String title, String detail) {
+    /** Experimental unfamiliar-tower alert: vibration and notification; sound only if turned on. */
+    private void raiseUnfamiliar(String key, String title, String detail) {
         String where = Radio.lastLocation(this);
-        EventLog.add(this, "ALERT", "No SIM: " + title + ". " + detail + (where.isEmpty() ? "" : " Location: " + where));
+        EventLog.add(this, "ALERT", title + ". " + detail + (where.isEmpty() ? "" : " Location: " + where));
         logFreshLocation();
 
-        Intent normal = new Intent(this, MonitorService.class).setAction(ACTION_MARK_NORMAL).putExtra(EXTRA_PLMN, plmn);
-        PendingIntent normalPi = PendingIntent.getService(this, 100 + Math.abs(plmn.hashCode() % 1000), normal,
+        Intent normal = new Intent(this, MonitorService.class).setAction(ACTION_MARK_NORMAL).putExtra(EXTRA_TOWER, key);
+        PendingIntent normalPi = PendingIntent.getService(this, 100, normal,
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
-        Notification.Builder b = new Notification.Builder(this, CH_NOSIM)
+        Notification.Builder b = new Notification.Builder(this, CH_UNFAMILIAR)
                 .setSmallIcon(android.R.drawable.stat_sys_warning)
-                .setContentTitle("⚠ " + title + " (no SIM)")
+                .setContentTitle("⚠ " + title)
                 .setContentText(detail)
                 .setStyle(new Notification.BigTextStyle().bigText(detail))
                 .setContentIntent(openApp())
                 .setCategory(Notification.CATEGORY_STATUS)
                 .setAutoCancel(true)
                 .addAction(new Notification.Action.Builder(null, "This is normal", normalPi).build());
-        boolean sound = Prefs.noSimSound(this);
+        boolean sound = Prefs.unfamiliarSound(this);
         if (sound) b.addAction(new Notification.Action.Builder(null, "Silence", serviceIntent(ACTION_SILENCE, 1)).build());
         NotificationManager nm = getSystemService(NotificationManager.class);
-        if (nm != null) nm.notify(NOTIF_NOSIM, b.build());
+        if (nm != null) nm.notify(NOTIF_UNFAMILIAR, b.build());
         if (sound) {
             playSound();
         } else {
@@ -518,10 +654,14 @@ public class MonitorService extends Service {
             provider = LocationManager.GPS_PROVIDER;
         }
         if (provider == null) return;
-        // Only keeps the last known location fresh for the log; the fixes themselves are not used.
+        Location seed = Radio.lastKnown(this);
+        if (seed != null) feedStillness(seed);
+        // Fixes keep the log's location fresh and tell whether the phone is staying in one place.
         locationListener = new LocationListener() {
             @Override
-            public void onLocationChanged(Location location) {}
+            public void onLocationChanged(Location location) {
+                feedStillness(location);
+            }
 
             @Override
             public void onProviderEnabled(String p) {}
@@ -534,11 +674,16 @@ public class MonitorService extends Service {
             public void onStatusChanged(String p, int status, Bundle extras) {}
         };
         try {
-            lm.requestLocationUpdates(provider, LOCATION_INTERVAL_MS, LOCATION_MIN_METRES, locationListener,
-                    Looper.getMainLooper());
+            // Minimum distance 0: fixes keep coming while still, so "still" and "no location" differ.
+            lm.requestLocationUpdates(provider, LOCATION_INTERVAL_MS, 0f, locationListener, Looper.getMainLooper());
         } catch (SecurityException | IllegalArgumentException e) {
             locationListener = null;
         }
+    }
+
+    private void feedStillness(Location l) {
+        stillness.onFix(l.getLatitude(), l.getLongitude(), l.hasAccuracy() ? l.getAccuracy() : Stillness.MAX_ACCURACY_M,
+                l.getElapsedRealtimeNanos() / 1_000_000L);
     }
 
     private void stopLocationUpdates() {
@@ -609,14 +754,15 @@ public class MonitorService extends Service {
                 NotificationManager.IMPORTANCE_HIGH);
         alerts.setDescription("Signs of a fake cell tower or SMS blaster.");
         alerts.enableVibration(true);
-        NotificationChannel noSim = new NotificationChannel(CH_NOSIM, "Experimental no-SIM alerts",
+        NotificationChannel unfamiliar = new NotificationChannel(CH_UNFAMILIAR, "Unfamiliar tower alerts (experimental)",
                 NotificationManager.IMPORTANCE_HIGH);
-        noSim.setDescription("Without a working SIM: the phone switched to a different network operator.");
-        noSim.enableVibration(false); // The service vibrates its own pattern.
-        noSim.setSound(null, null);
+        unfamiliar.setDescription("The phone switched to a tower it has never seen, while staying in one place.");
+        unfamiliar.enableVibration(false); // The service vibrates its own pattern.
+        unfamiliar.setSound(null, null);
+        nm.deleteNotificationChannel("nosim"); // Replaced in version 1.3.
         nm.createNotificationChannel(status);
         nm.createNotificationChannel(alerts);
-        nm.createNotificationChannel(noSim);
+        nm.createNotificationChannel(unfamiliar);
     }
 
     private Notification statusNotification(String text) {
