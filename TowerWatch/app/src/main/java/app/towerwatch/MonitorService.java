@@ -34,6 +34,7 @@ import android.telephony.TelephonyCallback;
 import android.telephony.TelephonyManager;
 
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
@@ -54,6 +55,7 @@ public class MonitorService extends Service {
     private static final String CH_ALERT = "alerts";
     private static final int NOTIF_STATUS = 1;
     private static final int NOTIF_ALERT = 2;
+    private static final int NOTIF_RESUME = 3;
 
     private static final long POLL_MS = 5_000;
     private static final long SOUND_MS = 30_000;
@@ -92,22 +94,30 @@ public class MonitorService extends Service {
         super.onCreate();
         handler = new Handler(Looper.getMainLooper());
         tm = getSystemService(TelephonyManager.class);
-        createChannels();
+        createChannels(this);
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent == null ? null : intent.getAction();
         if (ACTION_STOP.equals(action)) {
+            Prefs.setWantMonitoring(this, false);
             stopSelf();
             return START_NOT_STICKY;
         }
-        goForeground(running ? "Watching the network" : "Starting…");
+        if (!goForeground(running ? "Watching the network" : "Starting…")) {
+            // Android refused to run in the background (e.g. after the app was closed). Ask the user to resume.
+            EventLog.add(this, "WARN", "Android did not allow monitoring to restart in the background.");
+            showResumeNotice(this, "Tower Watch was stopped by Android. Tap to resume watching the network.");
+            stopSelf();
+            return START_NOT_STICKY;
+        }
         if (ACTION_SILENCE.equals(action)) {
             stopSound();
             return START_STICKY;
         }
-        if (!running) startMonitoring();
+        // A null intent means Android re-created the service after killing the app in the background.
+        if (!running) startMonitoring(intent == null);
         if (ACTION_TEST.equals(action)) {
             raise("Test alarm", "This is what an alert looks like. Nothing is wrong.");
         }
@@ -138,8 +148,11 @@ public class MonitorService extends Service {
     // ---- Monitoring ---------------------------------------------------------------------------
 
     @SuppressLint("WakelockTimeout") // Held for as long as the user keeps monitoring on.
-    private void startMonitoring() {
+    private void startMonitoring(boolean restartedBySystem) {
         running = true;
+        Prefs.setWantMonitoring(this, true);
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        if (nm != null) nm.cancel(NOTIF_RESUME);
         PowerManager pm = getSystemService(PowerManager.class);
         if (pm != null) {
             wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "TowerWatch:monitor");
@@ -150,8 +163,13 @@ public class MonitorService extends Service {
 
         Radio.Snapshot s = Radio.read(this);
         Set<String> allowed = Prefs.allowedPlmns(this, s.simPlmn);
+        if (restartedBySystem) {
+            EventLog.add(this, "WARN", "Android closed Tower Watch in the background and restarted it. "
+                    + "Set Battery to Unrestricted for this app if this keeps happening.");
+        }
         EventLog.add(this, "INFO", "Monitoring started. SIM: "
                 + (s.hasSim ? Plmn.pretty(s.simPlmn) : "none (reduced checks)")
+                + ", " + s.serviceName()
                 + ". Expected networks: " + (allowed.isEmpty() ? "any" : Plmn.join(allowed)) + ".");
         handler.post(poll);
         MainActivity.notifyChanged();
@@ -229,8 +247,14 @@ public class MonitorService extends Service {
             updateStatus(now);
         }
 
+        // Without a SIM, or with a SIM the network rejects (expired, deactivated), the phone only
+        // "camps" on whatever tower it can hear for emergency calls, often a real 2G one. That is
+        // normal, so the alarms below only apply when a working SIM is registered. A fake tower
+        // accepts the phone, so the phone still counts as registered when one catches it.
+        boolean working = s.hasSim && s.inService();
+
         // Rule 1: the phone fell back to 2G, which is what SMS blasters force.
-        setAlert("2g", Prefs.alarmOn2g(this) && s.is2g(),
+        setAlert("2g", working && Prefs.alarmOn2g(this) && s.is2g(),
                 "Phone dropped to 2G",
                 "SMS blasters force phones onto 2G. Now on: " + now, now);
 
@@ -241,25 +265,33 @@ public class MonitorService extends Service {
                 if (!p.isEmpty() && !allowed.contains(p)) foreign = p;
             }
         }
-        if (s.hasSim) {
+        if (working) {
             setAlert("plmn", foreign != null,
                     "Network changed to " + Plmn.pretty(foreign),
                     "Your SIM is " + Plmn.pretty(s.simPlmn) + " but the phone is on "
                             + Plmn.pretty(foreign) + ". Now on: " + now, now);
-        } else if (foreign != null && !foreign.equals(lastNoSimPlmn)) {
-            // Without a SIM the phone may camp on any operator for emergency calls; note it only.
-            EventLog.add(this, "WARN", "No SIM: phone is listening to " + Plmn.pretty(foreign) + ". " + now);
+        } else {
+            setAlert("plmn", false, "", "", now);
+            if (foreign != null && !foreign.equals(lastNoSimPlmn)) {
+                // Emergency-only camping may pick any operator; note it only.
+                EventLog.add(this, "INFO", "No working SIM: phone is listening to " + Plmn.pretty(foreign) + ".");
+            }
         }
         lastNoSimPlmn = foreign == null ? "" : foreign;
 
-        // Not an alarm: unusually strong 2G cells nearby are worth noting for a report.
-        long t = System.currentTimeMillis();
-        for (String n : s.strong2g) {
-            Long seen = seenNeighbours.get(n);
-            if (seen == null || t - seen > NEIGHBOUR_REPEAT_MS) {
-                seenNeighbours.put(n, t);
-                EventLog.add(this, "WARN", "Strong 2G cell nearby: " + n);
+        // Not an alarm: unusually strong 2G cells nearby are worth noting for a report. Only with a
+        // working SIM, since without one this modem reports placeholder signal values.
+        if (working) {
+            long t = System.currentTimeMillis();
+            List<String> fresh = new ArrayList<>();
+            for (String n : s.strong2g) {
+                Long seen = seenNeighbours.get(n);
+                if (seen == null || t - seen > NEIGHBOUR_REPEAT_MS) {
+                    seenNeighbours.put(n, t);
+                    fresh.add(n);
+                }
             }
+            if (!fresh.isEmpty()) EventLog.add(this, "WARN", "Strong 2G cells nearby: " + String.join("; ", fresh));
         }
         MainActivity.notifyChanged();
     }
@@ -388,8 +420,8 @@ public class MonitorService extends Service {
 
     // ---- Notifications ------------------------------------------------------------------------
 
-    private void createChannels() {
-        NotificationManager nm = getSystemService(NotificationManager.class);
+    static void createChannels(Context c) {
+        NotificationManager nm = c.getSystemService(NotificationManager.class);
         if (nm == null) return;
         NotificationChannel status = new NotificationChannel(CH_STATUS, "Monitoring status",
                 NotificationManager.IMPORTANCE_LOW);
@@ -414,9 +446,38 @@ public class MonitorService extends Service {
                 .build();
     }
 
-    private void goForeground(String text) {
+    /** Returns false if Android refuses to run the service in the foreground right now. */
+    private boolean goForeground(String text) {
         Notification n = statusNotification(text);
-        startForeground(NOTIF_STATUS, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION);
+        try {
+            startForeground(NOTIF_STATUS, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION);
+            return true;
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
+    /**
+     * Asks the user to reopen the app. Android only lets a location service start while the app
+     * is on screen, so after a restart or an update monitoring resumes when this is tapped.
+     */
+    static void showResumeNotice(Context c, String text) {
+        createChannels(c);
+        Intent i = new Intent(c, MainActivity.class)
+                .putExtra(MainActivity.EXTRA_RESUME, true)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        PendingIntent pi = PendingIntent.getActivity(c, 3, i,
+                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+        Notification n = new Notification.Builder(c, CH_ALERT)
+                .setSmallIcon(android.R.drawable.stat_sys_warning)
+                .setContentTitle("Tower Watch is paused")
+                .setContentText(text)
+                .setStyle(new Notification.BigTextStyle().bigText(text))
+                .setContentIntent(pi)
+                .setAutoCancel(true)
+                .build();
+        NotificationManager nm = c.getSystemService(NotificationManager.class);
+        if (nm != null) nm.notify(NOTIF_RESUME, n);
     }
 
     private void updateStatus(String text) {

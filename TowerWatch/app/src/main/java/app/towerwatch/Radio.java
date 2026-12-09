@@ -16,6 +16,7 @@ import android.telephony.CellInfoGsm;
 import android.telephony.CellInfoLte;
 import android.telephony.CellInfoNr;
 import android.telephony.CellInfoWcdma;
+import android.telephony.ServiceState;
 import android.telephony.TelephonyManager;
 
 import java.util.ArrayList;
@@ -28,6 +29,9 @@ final class Radio {
 
     /** A GSM cell louder than this that is not ours is worth a log line. */
     private static final int STRONG_2G_DBM = -65;
+    /** Signal readings outside this range are modem placeholders, not measurements. */
+    private static final int MIN_DBM = -150;
+    private static final int MAX_DBM = -40;
 
     static final class Snapshot {
         boolean hasSim;
@@ -44,6 +48,23 @@ final class Radio {
         boolean phonePermission;
         boolean locationPermission;
         boolean locationOn;
+        /** ServiceState.STATE_*, or -1 when it could not be read. */
+        int serviceState = -1;
+
+        /** True when the phone is registered on a network (a working SIM was accepted). */
+        boolean inService() {
+            return serviceState == ServiceState.STATE_IN_SERVICE || (serviceState < 0 && !regPlmn.isEmpty());
+        }
+
+        String serviceName() {
+            switch (serviceState) {
+                case ServiceState.STATE_IN_SERVICE: return "in service";
+                case ServiceState.STATE_EMERGENCY_ONLY: return "emergency calls only";
+                case ServiceState.STATE_OUT_OF_SERVICE: return "no service";
+                case ServiceState.STATE_POWER_OFF: return "radio off";
+                default: return regPlmn.isEmpty() ? "no service" : "in service";
+            }
+        }
 
         /** True when the phone is on a 2G (GSM/EDGE) network. */
         boolean is2g() {
@@ -51,14 +72,14 @@ final class Radio {
         }
 
         String signature() {
-            return regPlmn + "|" + servingPlmn + "|" + servingRat + "|" + servingId + "|" + netType;
+            return regPlmn + "|" + servingPlmn + "|" + servingRat + "|" + servingId + "|" + netType + "|" + serviceState;
         }
 
         String oneLine() {
             StringBuilder sb = new StringBuilder();
             sb.append(regPlmn.isEmpty() ? "no network" : Plmn.pretty(regPlmn));
             if (!regName.isEmpty()) sb.append(" \"").append(regName).append('"');
-            sb.append(", ").append(netTypeName(netType));
+            sb.append(" [").append(serviceName()).append("], ").append(netTypeName(netType));
             if (!servingRat.isEmpty()) {
                 sb.append(", cell ").append(servingRat);
                 if (!servingPlmn.isEmpty() && !servingPlmn.equals(regPlmn)) {
@@ -92,6 +113,8 @@ final class Radio {
                 int t = tm.getDataNetworkType();
                 if (t == TelephonyManager.NETWORK_TYPE_UNKNOWN) t = tm.getVoiceNetworkType();
                 s.netType = t;
+                ServiceState ss = tm.getServiceState();
+                if (ss != null) s.serviceState = ss.getState();
             } catch (SecurityException ignored) {
                 // Permission revoked between the check and the call.
             }
@@ -115,18 +138,21 @@ final class Radio {
         String plmn;
         String id;
         int dbm;
+        boolean known; // The modem gave a real cell identity, not a placeholder.
         if (ci instanceof CellInfoGsm) {
             CellIdentityGsm g = ((CellInfoGsm) ci).getCellIdentity();
             rat = "2G GSM";
             plmn = plmn(g.getMccString(), g.getMncString());
             id = "LAC " + val(g.getLac()) + " CID " + val(g.getCid()) + " ARFCN " + val(g.getArfcn());
             dbm = ((CellInfoGsm) ci).getCellSignalStrength().getDbm();
+            known = realId(g.getLac()) && realId(g.getCid());
         } else if (ci instanceof CellInfoWcdma) {
             CellIdentityWcdma w = ((CellInfoWcdma) ci).getCellIdentity();
             rat = "3G WCDMA";
             plmn = plmn(w.getMccString(), w.getMncString());
             id = "LAC " + val(w.getLac()) + " CID " + val(w.getCid());
             dbm = ((CellInfoWcdma) ci).getCellSignalStrength().getDbm();
+            known = realId(w.getLac()) && realId(w.getCid());
         } else if (ci instanceof CellInfoLte) {
             CellIdentityLte l = ((CellInfoLte) ci).getCellIdentity();
             rat = "4G LTE";
@@ -134,6 +160,7 @@ final class Radio {
             id = "TAC " + val(l.getTac()) + " CI " + val(l.getCi()) + " PCI " + val(l.getPci())
                     + " EARFCN " + val(l.getEarfcn());
             dbm = ((CellInfoLte) ci).getCellSignalStrength().getDbm();
+            known = realId(l.getCi());
         } else if (ci instanceof CellInfoNr) {
             CellIdentityNr n = (CellIdentityNr) ((CellInfoNr) ci).getCellIdentity();
             rat = "5G NR";
@@ -141,9 +168,16 @@ final class Radio {
             id = "TAC " + val(n.getTac()) + " NCI " + (n.getNci() == CellInfo.UNAVAILABLE_LONG ? "?" : n.getNci())
                     + " PCI " + val(n.getPci());
             dbm = ((CellInfoNr) ci).getCellSignalStrength().getDbm();
+            known = n.getNci() != CellInfo.UNAVAILABLE_LONG && n.getNci() > 0;
         } else {
             return;
         }
+
+        // Some modems (seen on an Exynos Galaxy S10e without a SIM) report placeholder cells such as
+        // "000-000 LAC 0 CID 0 -24 dBm". Ignore those entirely.
+        if (plmn.startsWith("000")) return;
+        boolean plausibleDbm = dbm != CellInfo.UNAVAILABLE && dbm >= MIN_DBM && dbm <= MAX_DBM;
+        if (!plausibleDbm) dbm = CellInfo.UNAVAILABLE;
 
         if (ci.isRegistered()) {
             // The first registered cell is the one carrying this SIM.
@@ -153,7 +187,7 @@ final class Radio {
                 s.servingId = id;
                 s.servingDbm = dbm;
             }
-        } else if (ci instanceof CellInfoGsm && dbm != CellInfo.UNAVAILABLE && dbm > STRONG_2G_DBM) {
+        } else if (ci instanceof CellInfoGsm && known && plausibleDbm && dbm > STRONG_2G_DBM) {
             s.strong2g.add((plmn.isEmpty() ? "unknown network" : Plmn.pretty(plmn)) + " " + id + " " + dbm + " dBm");
         }
     }
@@ -225,6 +259,11 @@ final class Radio {
 
     private static String plmn(String mcc, String mnc) {
         return mcc == null || mnc == null ? "" : mcc + mnc;
+    }
+
+    /** False for the "unknown" values modems use: unavailable, 0 and 65535. */
+    private static boolean realId(int v) {
+        return v != CellInfo.UNAVAILABLE && v > 0 && v != 65535;
     }
 
     private static String val(int v) {

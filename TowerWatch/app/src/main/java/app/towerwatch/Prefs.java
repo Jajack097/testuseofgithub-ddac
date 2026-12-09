@@ -11,6 +11,7 @@ final class Prefs {
     private static final String KEY_ALLOWED = "allowed_plmns";
     private static final String KEY_ALARM_2G = "alarm_2g";
     private static final String KEY_SMS = "sms_burst";
+    private static final String KEY_WANT = "want_monitoring";
 
     private static SharedPreferences p(Context c) {
         return c.getSharedPreferences("towerwatch", Context.MODE_PRIVATE);
@@ -39,6 +40,15 @@ final class Prefs {
 
     static void setSmsBurst(Context c, boolean v) {
         p(c).edit().putBoolean(KEY_SMS, v).apply();
+    }
+
+    /** Whether the user left monitoring on, so it can be resumed after a restart or update. */
+    static boolean wantMonitoring(Context c) {
+        return p(c).getBoolean(KEY_WANT, false);
+    }
+
+    static void setWantMonitoring(Context c, boolean v) {
+        p(c).edit().putBoolean(KEY_WANT, v).apply();
     }
 
     /** The networks this phone is expected to be on. Empty when there is no SIM and nothing typed in. */

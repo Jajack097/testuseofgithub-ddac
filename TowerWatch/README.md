@@ -11,6 +11,12 @@ and sounds an alarm when it sees the signs of an attack:
 | **SMS burst** | 3 or more SMS within 3 minutes | Blasters send spam to every phone in range at once |
 | *Strong 2G cell nearby* (log only) | A GSM cell louder than −65 dBm that the phone is not using | Useful evidence for a report |
 
+The alarms only apply while a **working SIM is registered** on the network. Without
+a SIM, or with one the network rejects (expired or deactivated), the phone only
+listens to nearby towers for emergency calls, often on a real 2G tower, which is
+normal. In that state the app logs what it sees but does not sound alarms. A fake
+tower accepts the phone, so the phone still counts as registered when one catches it.
+
 Each alert is written to an event log with the time, the network code, the
 cell ID and the phone's location, ready to share with MCMC or your operator.
 
@@ -36,8 +42,13 @@ For real detection, use dedicated hardware such as EFF's Rayhunter.
 - **Tap "Allow running in background"** and allow it. On Samsung, also open
   Settings › Apps › Tower Watch › Battery and choose **Unrestricted**.
 - **Keep the phone charging.** The app keeps the CPU awake while monitoring.
-- **Use an active SIM** from your normal operator if you can. Without a SIM,
-  only the 2G check is fully reliable.
+- **Use a working SIM** from your normal operator. A prepaid SIM with no credit
+  is fine as long as the network still accepts it. The **Service** line on the
+  main screen must say **in service**; if it says "no service" or "emergency
+  calls only", the SIM has been rejected and alarms stay paused.
+- **After a restart or an app update**, Android does not let the app restart
+  its monitoring by itself. A "Tower Watch is paused" notification appears; tap
+  it to resume.
 - Leave **Expected networks** empty to use the SIM's operator automatically.
   CelcomDigi SIMs accept `502-13`, `502-16` and `502-19`.
 - Tap **Test alarm** once to check the sound and notification work.
