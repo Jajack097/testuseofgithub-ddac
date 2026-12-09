@@ -1,0 +1,436 @@
+package app.towerwatch;
+
+import android.Manifest;
+import android.annotation.SuppressLint;
+import android.annotation.TargetApi;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.Service;
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.pm.ServiceInfo;
+import android.location.LocationManager;
+import android.media.AudioAttributes;
+import android.media.Ringtone;
+import android.media.RingtoneManager;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Handler;
+import android.os.IBinder;
+import android.os.Looper;
+import android.os.PowerManager;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
+import android.provider.Telephony;
+import android.telephony.CellInfo;
+import android.telephony.PhoneStateListener;
+import android.telephony.ServiceState;
+import android.telephony.SmsMessage;
+import android.telephony.TelephonyCallback;
+import android.telephony.TelephonyManager;
+
+import java.util.ArrayDeque;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+/**
+ * Watches the network in the background and sounds an alarm on the signs of an SMS blaster:
+ * dropping to 2G, landing on a network that is not the SIM's, or a burst of incoming SMS.
+ */
+public class MonitorService extends Service {
+    static final String ACTION_STOP = "app.towerwatch.STOP";
+    static final String ACTION_SILENCE = "app.towerwatch.SILENCE";
+    static final String ACTION_TEST = "app.towerwatch.TEST";
+
+    private static final String CH_STATUS = "status";
+    private static final String CH_ALERT = "alerts";
+    private static final int NOTIF_STATUS = 1;
+    private static final int NOTIF_ALERT = 2;
+
+    private static final long POLL_MS = 5_000;
+    private static final long SOUND_MS = 30_000;
+    private static final long SMS_WINDOW_MS = 3 * 60_000;
+    private static final int SMS_BURST = 3;
+    private static final long NEIGHBOUR_REPEAT_MS = 60 * 60_000;
+
+    static volatile boolean running;
+
+    private Handler handler;
+    private TelephonyManager tm;
+    private Object telephonyListener;
+    private BroadcastReceiver smsReceiver;
+    private PowerManager.WakeLock wakeLock;
+    private Ringtone ringtone;
+
+    private String lastSignature = "";
+    private String lastNoSimPlmn = "";
+    private final Set<String> activeAlerts = new HashSet<>();
+    private final Map<String, Long> seenNeighbours = new HashMap<>();
+    private final ArrayDeque<Long> smsTimes = new ArrayDeque<>();
+    private final ArrayDeque<String> smsSenders = new ArrayDeque<>();
+    private long lastSmsAlarm;
+
+    private final Runnable poll = new Runnable() {
+        @Override
+        public void run() {
+            check();
+            handler.postDelayed(this, POLL_MS);
+        }
+    };
+    private final Runnable silence = this::stopSound;
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        handler = new Handler(Looper.getMainLooper());
+        tm = getSystemService(TelephonyManager.class);
+        createChannels();
+    }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        String action = intent == null ? null : intent.getAction();
+        if (ACTION_STOP.equals(action)) {
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        goForeground(running ? "Watching the network" : "Starting…");
+        if (ACTION_SILENCE.equals(action)) {
+            stopSound();
+            return START_STICKY;
+        }
+        if (!running) startMonitoring();
+        if (ACTION_TEST.equals(action)) {
+            raise("Test alarm", "This is what an alert looks like. Nothing is wrong.");
+        }
+        return START_STICKY;
+    }
+
+    @Override
+    public void onDestroy() {
+        running = false;
+        handler.removeCallbacksAndMessages(null);
+        unregisterTelephony();
+        if (smsReceiver != null) {
+            unregisterReceiver(smsReceiver);
+            smsReceiver = null;
+        }
+        stopSound();
+        if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
+        EventLog.add(this, "INFO", "Monitoring stopped.");
+        MainActivity.notifyChanged();
+        super.onDestroy();
+    }
+
+    @Override
+    public IBinder onBind(Intent intent) {
+        return null;
+    }
+
+    // ---- Monitoring ---------------------------------------------------------------------------
+
+    @SuppressLint("WakelockTimeout") // Held for as long as the user keeps monitoring on.
+    private void startMonitoring() {
+        running = true;
+        PowerManager pm = getSystemService(PowerManager.class);
+        if (pm != null) {
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "TowerWatch:monitor");
+            wakeLock.acquire();
+        }
+        registerTelephony();
+        registerSms();
+
+        Radio.Snapshot s = Radio.read(this);
+        Set<String> allowed = Prefs.allowedPlmns(this, s.simPlmn);
+        EventLog.add(this, "INFO", "Monitoring started. SIM: "
+                + (s.hasSim ? Plmn.pretty(s.simPlmn) : "none (reduced checks)")
+                + ". Expected networks: " + (allowed.isEmpty() ? "any" : Plmn.join(allowed)) + ".");
+        handler.post(poll);
+        MainActivity.notifyChanged();
+    }
+
+    private void registerTelephony() {
+        if (tm == null) return;
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                Callback cb = new Callback();
+                tm.registerTelephonyCallback(getMainExecutor(), cb);
+                telephonyListener = cb;
+            } else {
+                registerLegacyListener();
+            }
+        } catch (SecurityException e) {
+            // Missing permission: the 5-second poll still runs.
+            EventLog.add(this, "WARN", "Live network updates unavailable (" + e.getMessage() + "); polling instead.");
+        }
+    }
+
+    @SuppressWarnings("deprecation") // PhoneStateListener is the only option before Android 12.
+    private void registerLegacyListener() {
+        PhoneStateListener l = new PhoneStateListener() {
+            @Override
+            public void onServiceStateChanged(ServiceState serviceState) {
+                check();
+            }
+
+            @Override
+            public void onCellInfoChanged(List<CellInfo> cellInfo) {
+                check();
+            }
+        };
+        tm.listen(l, PhoneStateListener.LISTEN_SERVICE_STATE | PhoneStateListener.LISTEN_CELL_INFO);
+        telephonyListener = l;
+    }
+
+    @SuppressWarnings("deprecation")
+    private void unregisterTelephony() {
+        if (tm == null || telephonyListener == null) return;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && telephonyListener instanceof TelephonyCallback) {
+            tm.unregisterTelephonyCallback((TelephonyCallback) telephonyListener);
+        } else if (telephonyListener instanceof PhoneStateListener) {
+            tm.listen((PhoneStateListener) telephonyListener, PhoneStateListener.LISTEN_NONE);
+        }
+        telephonyListener = null;
+    }
+
+    @TargetApi(Build.VERSION_CODES.S)
+    private final class Callback extends TelephonyCallback
+            implements TelephonyCallback.ServiceStateListener, TelephonyCallback.CellInfoListener {
+        @Override
+        public void onServiceStateChanged(ServiceState serviceState) {
+            check();
+        }
+
+        @Override
+        public void onCellInfoChanged(List<CellInfo> cellInfo) {
+            check();
+        }
+    }
+
+    /** Reads the network and applies the rules. Runs on the main thread. */
+    private void check() {
+        if (!running) return;
+        Radio.Snapshot s = Radio.read(this);
+        Set<String> allowed = Prefs.allowedPlmns(this, s.simPlmn);
+        String now = s.oneLine();
+
+        String sig = s.signature();
+        if (!sig.equals(lastSignature)) {
+            lastSignature = sig;
+            EventLog.add(this, "INFO", "Now on: " + now);
+            updateStatus(now);
+        }
+
+        // Rule 1: the phone fell back to 2G, which is what SMS blasters force.
+        setAlert("2g", Prefs.alarmOn2g(this) && s.is2g(),
+                "Phone dropped to 2G",
+                "SMS blasters force phones onto 2G. Now on: " + now, now);
+
+        // Rule 2: the network is not one the SIM belongs to (e.g. CelcomDigi SIM showing Maxis).
+        String foreign = null;
+        if (!allowed.isEmpty()) {
+            for (String p : new String[] {s.regPlmn, s.servingPlmn}) {
+                if (!p.isEmpty() && !allowed.contains(p)) foreign = p;
+            }
+        }
+        if (s.hasSim) {
+            setAlert("plmn", foreign != null,
+                    "Network changed to " + Plmn.pretty(foreign),
+                    "Your SIM is " + Plmn.pretty(s.simPlmn) + " but the phone is on "
+                            + Plmn.pretty(foreign) + ". Now on: " + now, now);
+        } else if (foreign != null && !foreign.equals(lastNoSimPlmn)) {
+            // Without a SIM the phone may camp on any operator for emergency calls; note it only.
+            EventLog.add(this, "WARN", "No SIM: phone is listening to " + Plmn.pretty(foreign) + ". " + now);
+        }
+        lastNoSimPlmn = foreign == null ? "" : foreign;
+
+        // Not an alarm: unusually strong 2G cells nearby are worth noting for a report.
+        long t = System.currentTimeMillis();
+        for (String n : s.strong2g) {
+            Long seen = seenNeighbours.get(n);
+            if (seen == null || t - seen > NEIGHBOUR_REPEAT_MS) {
+                seenNeighbours.put(n, t);
+                EventLog.add(this, "WARN", "Strong 2G cell nearby: " + n);
+            }
+        }
+        MainActivity.notifyChanged();
+    }
+
+    /** Raises an alert when a condition starts, and logs when it clears. */
+    private void setAlert(String key, boolean active, String title, String detail, String now) {
+        if (active) {
+            if (activeAlerts.add(key)) raise(title, detail);
+        } else if (activeAlerts.remove(key)) {
+            EventLog.add(this, "INFO", "Cleared (" + key + "). Now on: " + now);
+        }
+    }
+
+    // ---- SMS burst ----------------------------------------------------------------------------
+
+    private void registerSms() {
+        if (!Prefs.smsBurst(this) || !Radio.granted(this, Manifest.permission.RECEIVE_SMS)) return;
+        smsReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                SmsMessage[] parts = Telephony.Sms.Intents.getMessagesFromIntent(intent);
+                if (parts == null || parts.length == 0) return;
+                StringBuilder body = new StringBuilder();
+                for (SmsMessage m : parts) body.append(m.getMessageBody());
+                onSms(parts[0].getOriginatingAddress(), body.toString());
+            }
+        };
+        IntentFilter f = new IntentFilter(Telephony.Sms.Intents.SMS_RECEIVED_ACTION);
+        // SMS_RECEIVED is a protected broadcast: only the system can send it.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(smsReceiver, f, Context.RECEIVER_EXPORTED);
+        } else {
+            registerReceiver(smsReceiver, f);
+        }
+    }
+
+    private void onSms(String from, String body) {
+        String sender = from == null ? "unknown" : from;
+        String snippet = body.length() > 80 ? body.substring(0, 80) + "…" : body;
+        Radio.Snapshot s = Radio.read(this);
+        EventLog.add(this, "INFO", "SMS from " + sender + ": " + snippet + " | Network: " + s.oneLine());
+
+        long t = System.currentTimeMillis();
+        smsTimes.addLast(t);
+        smsSenders.addLast(sender);
+        while (!smsTimes.isEmpty() && t - smsTimes.peekFirst() > SMS_WINDOW_MS) {
+            smsTimes.removeFirst();
+            smsSenders.removeFirst();
+        }
+        if (smsTimes.size() >= SMS_BURST && t - lastSmsAlarm > SMS_WINDOW_MS) {
+            lastSmsAlarm = t;
+            Set<String> senders = new LinkedHashSet<>(smsSenders);
+            raise("Burst of SMS", smsTimes.size() + " messages in 3 minutes from " + String.join(", ", senders)
+                    + ". Network: " + s.oneLine());
+        }
+    }
+
+    // ---- Alerts -------------------------------------------------------------------------------
+
+    private void raise(String title, String detail) {
+        String where = Radio.lastLocation(this);
+        EventLog.add(this, "ALERT", title + ". " + detail + (where.isEmpty() ? "" : " Location: " + where));
+        logFreshLocation();
+
+        Notification n = new Notification.Builder(this, CH_ALERT)
+                .setSmallIcon(android.R.drawable.stat_sys_warning)
+                .setContentTitle("⚠ " + title)
+                .setContentText(detail)
+                .setStyle(new Notification.BigTextStyle().bigText(detail))
+                .setContentIntent(openApp())
+                .setCategory(Notification.CATEGORY_ALARM)
+                .setAutoCancel(true)
+                .addAction(new Notification.Action.Builder(null, "Silence", serviceIntent(ACTION_SILENCE, 1)).build())
+                .build();
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        if (nm != null) nm.notify(NOTIF_ALERT, n);
+        playSound();
+    }
+
+    /** Asks for a current fix so the log has a precise place for the report. */
+    @SuppressLint("MissingPermission") // Guarded by the permission check.
+    private void logFreshLocation() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R
+                || !Radio.granted(this, Manifest.permission.ACCESS_FINE_LOCATION)) return;
+        LocationManager lm = getSystemService(LocationManager.class);
+        if (lm == null || !lm.isLocationEnabled()) return;
+        String provider = lm.isProviderEnabled(LocationManager.GPS_PROVIDER)
+                ? LocationManager.GPS_PROVIDER : LocationManager.NETWORK_PROVIDER;
+        try {
+            lm.getCurrentLocation(provider, null, getMainExecutor(), loc -> {
+                if (loc != null) EventLog.add(this, "INFO", "Location at alert: " + Radio.formatLocation(loc));
+            });
+        } catch (SecurityException | IllegalArgumentException ignored) {
+            // The last known location was already logged.
+        }
+    }
+
+    private void playSound() {
+        stopSound();
+        Uri uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM);
+        if (uri == null) uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
+        ringtone = RingtoneManager.getRingtone(this, uri);
+        if (ringtone != null) {
+            ringtone.setAudioAttributes(new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ALARM)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build());
+            ringtone.setLooping(true);
+            ringtone.play();
+        }
+        Vibrator v = getSystemService(Vibrator.class);
+        if (v != null && v.hasVibrator()) {
+            v.vibrate(VibrationEffect.createWaveform(new long[] {0, 800, 400, 800, 400, 800, 400, 800}, -1));
+        }
+        handler.removeCallbacks(silence);
+        handler.postDelayed(silence, SOUND_MS);
+    }
+
+    private void stopSound() {
+        handler.removeCallbacks(silence);
+        if (ringtone != null) {
+            ringtone.stop();
+            ringtone = null;
+        }
+    }
+
+    // ---- Notifications ------------------------------------------------------------------------
+
+    private void createChannels() {
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        if (nm == null) return;
+        NotificationChannel status = new NotificationChannel(CH_STATUS, "Monitoring status",
+                NotificationManager.IMPORTANCE_LOW);
+        status.setDescription("Shown while Tower Watch is watching the network.");
+        NotificationChannel alerts = new NotificationChannel(CH_ALERT, "Fake tower alerts",
+                NotificationManager.IMPORTANCE_HIGH);
+        alerts.setDescription("Signs of a fake cell tower or SMS blaster.");
+        alerts.enableVibration(true);
+        nm.createNotificationChannel(status);
+        nm.createNotificationChannel(alerts);
+    }
+
+    private Notification statusNotification(String text) {
+        return new Notification.Builder(this, CH_STATUS)
+                .setSmallIcon(android.R.drawable.ic_menu_mylocation)
+                .setContentTitle("Tower Watch is on")
+                .setContentText(text)
+                .setStyle(new Notification.BigTextStyle().bigText(text))
+                .setContentIntent(openApp())
+                .setOngoing(true)
+                .addAction(new Notification.Action.Builder(null, "Stop", serviceIntent(ACTION_STOP, 2)).build())
+                .build();
+    }
+
+    private void goForeground(String text) {
+        Notification n = statusNotification(text);
+        startForeground(NOTIF_STATUS, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION);
+    }
+
+    private void updateStatus(String text) {
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        if (nm != null) nm.notify(NOTIF_STATUS, statusNotification(text));
+    }
+
+    private PendingIntent openApp() {
+        Intent i = new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        return PendingIntent.getActivity(this, 0, i, PendingIntent.FLAG_IMMUTABLE);
+    }
+
+    private PendingIntent serviceIntent(String action, int requestCode) {
+        Intent i = new Intent(this, MonitorService.class).setAction(action);
+        return PendingIntent.getService(this, requestCode, i, PendingIntent.FLAG_IMMUTABLE);
+    }
+}
