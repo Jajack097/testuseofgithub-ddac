@@ -1,0 +1,49 @@
+package app.towerwatch;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+
+import java.util.Set;
+
+final class Prefs {
+    private Prefs() {}
+
+    private static final String KEY_ALLOWED = "allowed_plmns";
+    private static final String KEY_ALARM_2G = "alarm_2g";
+    private static final String KEY_SMS = "sms_burst";
+
+    private static SharedPreferences p(Context c) {
+        return c.getSharedPreferences("towerwatch", Context.MODE_PRIVATE);
+    }
+
+    /** Networks the user typed in; empty means "work it out from the SIM". */
+    static String customAllowed(Context c) {
+        return p(c).getString(KEY_ALLOWED, "");
+    }
+
+    static void setCustomAllowed(Context c, String value) {
+        p(c).edit().putString(KEY_ALLOWED, value == null ? "" : value.trim()).apply();
+    }
+
+    static boolean alarmOn2g(Context c) {
+        return p(c).getBoolean(KEY_ALARM_2G, true);
+    }
+
+    static void setAlarmOn2g(Context c, boolean v) {
+        p(c).edit().putBoolean(KEY_ALARM_2G, v).apply();
+    }
+
+    static boolean smsBurst(Context c) {
+        return p(c).getBoolean(KEY_SMS, true);
+    }
+
+    static void setSmsBurst(Context c, boolean v) {
+        p(c).edit().putBoolean(KEY_SMS, v).apply();
+    }
+
+    /** The networks this phone is expected to be on. Empty when there is no SIM and nothing typed in. */
+    static Set<String> allowedPlmns(Context c, String simPlmn) {
+        Set<String> custom = Plmn.parse(customAllowed(c));
+        return custom.isEmpty() ? Plmn.family(simPlmn) : custom;
+    }
+}

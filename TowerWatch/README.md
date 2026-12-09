@@ -1,0 +1,53 @@
+# Tower Watch
+
+A small Android app that turns a spare phone into an early-warning alarm for
+**fake cell towers / SMS blasters**. It watches what the phone's modem reports
+and sounds an alarm when it sees the signs of an attack:
+
+| Check | What triggers it | Why it matters |
+|---|---|---|
+| **2G downgrade** | The phone's network type becomes GSM/GPRS/EDGE (2G) | SMS blasters force phones onto 2G, which has weak security |
+| **Wrong network** | The phone is on a network code that is not the SIM's (e.g. a CelcomDigi SIM on `502-12` Maxis) | Blasters pretend to be a real operator |
+| **SMS burst** | 3 or more SMS within 3 minutes | Blasters send spam to every phone in range at once |
+| *Strong 2G cell nearby* (log only) | A GSM cell louder than −65 dBm that the phone is not using | Useful evidence for a report |
+
+Each alert is written to an event log with the time, the network code, the
+cell ID and the phone's location, ready to share with MCMC or your operator.
+
+## Limits
+
+Normal Android apps cannot see the raw signalling between phone and tower, so
+Tower Watch spots the **symptoms** of an SMS blaster, not proof of one. It can
+miss a sophisticated fake tower, and a real 2G network can set off the 2G alarm.
+For real detection, use dedicated hardware such as EFF's Rayhunter.
+
+## Install on the phone
+
+1. Download `TowerWatch.apk` onto the phone.
+2. Open it. When Android asks, allow your browser or file manager to
+   **install unknown apps**, then tap **Install**. Play Protect may warn that
+   the app is unknown; choose **Install anyway**.
+3. Open **Tower Watch** and tap **Start monitoring**. Allow **Location**
+   (choose "While using the app"), **Phone** and, optionally, **SMS**.
+
+## Set up for best results
+
+- **Turn Location on.** Android hides cell tower details while Location is off.
+- **Tap "Allow running in background"** and allow it. On Samsung, also open
+  Settings › Apps › Tower Watch › Battery and choose **Unrestricted**.
+- **Keep the phone charging.** The app keeps the CPU awake while monitoring.
+- **Use an active SIM** from your normal operator if you can. Without a SIM,
+  only the 2G check is fully reliable.
+- Leave **Expected networks** empty to use the SIM's operator automatically.
+  CelcomDigi SIMs accept `502-13`, `502-16` and `502-19`.
+- Tap **Test alarm** once to check the sound and notification work.
+
+## Build from source
+
+Requires JDK 17+ and the Android SDK (platform 34, build-tools 34).
+
+```sh
+echo "sdk.dir=/path/to/android-sdk" > local.properties
+./gradlew assembleDebug
+# APK: app/build/outputs/apk/debug/app-debug.apk
+```
