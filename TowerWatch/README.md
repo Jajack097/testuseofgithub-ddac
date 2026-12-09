@@ -17,6 +17,25 @@ listens to nearby towers for emergency calls, often on a real 2G tower, which is
 normal. In that state the app logs what it sees but does not sound alarms. A fake
 tower accepts the phone, so the phone still counts as registered when one catches it.
 
+### Experimental: without a working SIM
+
+Turn on **"Vibrate when the phone switches to a different network operator"**.
+The app learns which operator the phone normally listens to without a SIM
+(after about 10 minutes on one network) and then vibrates if the phone stays on
+a **different operator's** network for 15 seconds or more, as when the bakery's
+fake tower showed "Maxis MY". Changing towers within the same operator is
+ignored. Tap **This is normal** on the notification to stop alerts for a network
+that really is normal where you are, or **Reset learned networks** to start over.
+
+It cannot catch a fake tower that copies your normal operator's code, and it
+works best when the phone stays in one place.
+
+### Log
+
+Every tower change is logged with the phone's location, and a **"Still
+watching"** line with the battery level is written every 30 minutes, so the log
+shows that monitoring kept running with the screen off.
+
 Each alert is written to an event log with the time, the network code, the
 cell ID and the phone's location, ready to share with MCMC or your operator.
 

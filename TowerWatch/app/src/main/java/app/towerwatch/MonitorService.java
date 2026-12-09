@@ -13,16 +13,21 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.ServiceInfo;
+import android.location.Location;
+import android.location.LocationListener;
 import android.location.LocationManager;
 import android.media.AudioAttributes;
 import android.media.Ringtone;
 import android.media.RingtoneManager;
 import android.net.Uri;
+import android.os.BatteryManager;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.os.SystemClock;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.provider.Telephony;
@@ -50,18 +55,27 @@ public class MonitorService extends Service {
     static final String ACTION_STOP = "app.towerwatch.STOP";
     static final String ACTION_SILENCE = "app.towerwatch.SILENCE";
     static final String ACTION_TEST = "app.towerwatch.TEST";
+    static final String ACTION_MARK_NORMAL = "app.towerwatch.MARK_NORMAL";
+    static final String ACTION_RESET_NOSIM = "app.towerwatch.RESET_NOSIM";
+    private static final String EXTRA_PLMN = "plmn";
 
     private static final String CH_STATUS = "status";
     private static final String CH_ALERT = "alerts";
+    private static final String CH_NOSIM = "nosim";
     private static final int NOTIF_STATUS = 1;
     private static final int NOTIF_ALERT = 2;
     private static final int NOTIF_RESUME = 3;
+    private static final int NOTIF_NOSIM = 4;
 
     private static final long POLL_MS = 5_000;
     private static final long SOUND_MS = 30_000;
     private static final long SMS_WINDOW_MS = 3 * 60_000;
     private static final int SMS_BURST = 3;
     private static final long NEIGHBOUR_REPEAT_MS = 60 * 60_000;
+    private static final long HEARTBEAT_MS = 30 * 60_000;
+    private static final long SAVE_LEARNED_MS = 60_000;
+    private static final long LOCATION_INTERVAL_MS = 60_000;
+    private static final float LOCATION_MIN_METRES = 25f;
 
     static volatile boolean running;
 
@@ -73,7 +87,11 @@ public class MonitorService extends Service {
     private Ringtone ringtone;
 
     private String lastSignature = "";
-    private String lastNoSimPlmn = "";
+    private final NoSimWatch noSim = new NoSimWatch();
+    private String lastLearned;
+    private long lastLearnedSave;
+    private long lastHeartbeat;
+    private LocationListener locationListener;
     private final Set<String> activeAlerts = new HashSet<>();
     private final Map<String, Long> seenNeighbours = new HashMap<>();
     private final ArrayDeque<Long> smsTimes = new ArrayDeque<>();
@@ -105,6 +123,32 @@ public class MonitorService extends Service {
             stopSelf();
             return START_NOT_STICKY;
         }
+        // Handled before going to the foreground: these only change settings.
+        if (ACTION_MARK_NORMAL.equals(action)) {
+            String plmn = intent.getStringExtra(EXTRA_PLMN);
+            if (plmn != null) {
+                Prefs.addNoSimMarkedNormal(this, plmn);
+                EventLog.add(this, "INFO", Plmn.pretty(plmn) + " marked as normal: no more no-SIM alerts for it.");
+            }
+            stopSound();
+            NotificationManager nm = getSystemService(NotificationManager.class);
+            if (nm != null) nm.cancel(NOTIF_NOSIM);
+            if (!running) {
+                stopSelf();
+                return START_NOT_STICKY;
+            }
+            return START_STICKY;
+        }
+        if (ACTION_RESET_NOSIM.equals(action)) {
+            noSim.reset();
+            lastLearned = null;
+            EventLog.add(this, "INFO", "No-SIM learning reset: learning the normal network again.");
+            if (!running) {
+                stopSelf();
+                return START_NOT_STICKY;
+            }
+            return START_STICKY;
+        }
         if (!goForeground(running ? "Watching the network" : "Starting…")) {
             // Android refused to run in the background (e.g. after the app was closed). Ask the user to resume.
             EventLog.add(this, "WARN", "Android did not allow monitoring to restart in the background.");
@@ -126,16 +170,19 @@ public class MonitorService extends Service {
 
     @Override
     public void onDestroy() {
+        boolean wasRunning = running;
         running = false;
         handler.removeCallbacksAndMessages(null);
+        if (wasRunning) Prefs.setNoSimLearned(this, noSim.snapshot());
         unregisterTelephony();
         if (smsReceiver != null) {
             unregisterReceiver(smsReceiver);
             smsReceiver = null;
         }
         stopSound();
+        stopLocationUpdates();
         if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
-        EventLog.add(this, "INFO", "Monitoring stopped.");
+        if (wasRunning) EventLog.add(this, "INFO", "Monitoring stopped.");
         MainActivity.notifyChanged();
         super.onDestroy();
     }
@@ -160,6 +207,11 @@ public class MonitorService extends Service {
         }
         registerTelephony();
         registerSms();
+        startLocationUpdates();
+        noSim.load(Prefs.noSimLearned(this));
+        lastLearned = noSim.learned();
+        lastLearnedSave = SystemClock.elapsedRealtime();
+        lastHeartbeat = SystemClock.elapsedRealtime();
 
         Radio.Snapshot s = Radio.read(this);
         Set<String> allowed = Prefs.allowedPlmns(this, s.simPlmn);
@@ -243,7 +295,8 @@ public class MonitorService extends Service {
         String sig = s.signature();
         if (!sig.equals(lastSignature)) {
             lastSignature = sig;
-            EventLog.add(this, "INFO", "Now on: " + now);
+            String where = Radio.lastLocation(this);
+            EventLog.add(this, "INFO", "Now on: " + now + (where.isEmpty() ? "" : " @ " + where));
             updateStatus(now);
         }
 
@@ -272,12 +325,15 @@ public class MonitorService extends Service {
                             + Plmn.pretty(foreign) + ". Now on: " + now, now);
         } else {
             setAlert("plmn", false, "", "", now);
-            if (foreign != null && !foreign.equals(lastNoSimPlmn)) {
-                // Emergency-only camping may pick any operator; note it only.
-                EventLog.add(this, "INFO", "No working SIM: phone is listening to " + Plmn.pretty(foreign) + ".");
-            }
         }
-        lastNoSimPlmn = foreign == null ? "" : foreign;
+
+        // Experimental: without a working SIM, watch for a switch to another operator's network.
+        if (working) {
+            noSim.clearTransient();
+        } else {
+            checkNoSim(s, now);
+        }
+        heartbeat(now);
 
         // Not an alarm: unusually strong 2G cells nearby are worth noting for a report. Only with a
         // working SIM, since without one this modem reports placeholder signal values.
@@ -294,6 +350,53 @@ public class MonitorService extends Service {
             if (!fresh.isEmpty()) EventLog.add(this, "WARN", "Strong 2G cells nearby: " + String.join("; ", fresh));
         }
         MainActivity.notifyChanged();
+    }
+
+    private void checkNoSim(Radio.Snapshot s, String now) {
+        String plmn = !s.servingPlmn.isEmpty() ? s.servingPlmn : s.regPlmn;
+        long t = SystemClock.elapsedRealtime();
+        Set<String> extra = Prefs.noSimExtraNormal(this);
+        NoSimWatch.Event e = noSim.update(plmn, t, extra);
+
+        String learned = noSim.learned();
+        if (learned != null && !learned.equals(lastLearned)) {
+            lastLearned = learned;
+            EventLog.add(this, "INFO", "No SIM: learned the normal network: " + Plmn.pretty(learned) + ".");
+        }
+        if (t - lastLearnedSave >= SAVE_LEARNED_MS) {
+            lastLearnedSave = t;
+            Prefs.setNoSimLearned(this, noSim.snapshot());
+        }
+
+        if (e == NoSimWatch.Event.ALERT) {
+            Set<String> normal = noSim.normal(extra);
+            String detail = "Without a SIM this phone normally listens to " + Plmn.join(normal)
+                    + ", but it switched to " + Plmn.pretty(plmn) + ". This can be a fake tower. Now on: " + now;
+            if (Prefs.noSimAlert(this)) {
+                raiseNoSim(plmn, "Network changed to " + Plmn.pretty(plmn), detail);
+            } else {
+                EventLog.add(this, "WARN", "No SIM: network changed to " + Plmn.pretty(plmn)
+                        + " (experimental alert is off). " + detail);
+            }
+        } else if (e == NoSimWatch.Event.BACK_TO_NORMAL) {
+            EventLog.add(this, "INFO", "No SIM: back on the normal network " + Plmn.pretty(plmn) + ".");
+            NotificationManager nm = getSystemService(NotificationManager.class);
+            if (nm != null) nm.cancel(NOTIF_NOSIM);
+        }
+    }
+
+    /** Writes a "still watching" line every 30 minutes, so the log proves monitoring kept running. */
+    private void heartbeat(String now) {
+        long t = SystemClock.elapsedRealtime();
+        if (t - lastHeartbeat < HEARTBEAT_MS) return;
+        lastHeartbeat = t;
+        String battery = "";
+        BatteryManager bm = getSystemService(BatteryManager.class);
+        if (bm != null) {
+            int pct = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY);
+            battery = " (battery " + pct + "%" + (bm.isCharging() ? ", charging" : "") + ")";
+        }
+        EventLog.add(this, "INFO", "Still watching" + battery + ". Now on: " + now);
     }
 
     /** Raises an alert when a condition starts, and logs when it clears. */
@@ -371,6 +474,80 @@ public class MonitorService extends Service {
         playSound();
     }
 
+    /** Experimental no-SIM alert: vibration and notification; sound only if the user turned it on. */
+    private void raiseNoSim(String plmn, String title, String detail) {
+        String where = Radio.lastLocation(this);
+        EventLog.add(this, "ALERT", "No SIM: " + title + ". " + detail + (where.isEmpty() ? "" : " Location: " + where));
+        logFreshLocation();
+
+        Intent normal = new Intent(this, MonitorService.class).setAction(ACTION_MARK_NORMAL).putExtra(EXTRA_PLMN, plmn);
+        PendingIntent normalPi = PendingIntent.getService(this, 100 + Math.abs(plmn.hashCode() % 1000), normal,
+                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+        Notification.Builder b = new Notification.Builder(this, CH_NOSIM)
+                .setSmallIcon(android.R.drawable.stat_sys_warning)
+                .setContentTitle("⚠ " + title + " (no SIM)")
+                .setContentText(detail)
+                .setStyle(new Notification.BigTextStyle().bigText(detail))
+                .setContentIntent(openApp())
+                .setCategory(Notification.CATEGORY_STATUS)
+                .setAutoCancel(true)
+                .addAction(new Notification.Action.Builder(null, "This is normal", normalPi).build());
+        boolean sound = Prefs.noSimSound(this);
+        if (sound) b.addAction(new Notification.Action.Builder(null, "Silence", serviceIntent(ACTION_SILENCE, 1)).build());
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        if (nm != null) nm.notify(NOTIF_NOSIM, b.build());
+        if (sound) {
+            playSound();
+        } else {
+            vibrate(new long[] {0, 400, 250, 400, 250, 400});
+        }
+    }
+
+    @SuppressLint("MissingPermission") // Guarded by the permission check.
+    private void startLocationUpdates() {
+        if (!Radio.granted(this, Manifest.permission.ACCESS_FINE_LOCATION)) return;
+        LocationManager lm = getSystemService(LocationManager.class);
+        if (lm == null) return;
+        String provider = null;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && lm.hasProvider(LocationManager.FUSED_PROVIDER)
+                && lm.isProviderEnabled(LocationManager.FUSED_PROVIDER)) {
+            provider = LocationManager.FUSED_PROVIDER;
+        } else if (lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
+            provider = LocationManager.NETWORK_PROVIDER;
+        } else if (lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
+            provider = LocationManager.GPS_PROVIDER;
+        }
+        if (provider == null) return;
+        // Only keeps the last known location fresh for the log; the fixes themselves are not used.
+        locationListener = new LocationListener() {
+            @Override
+            public void onLocationChanged(Location location) {}
+
+            @Override
+            public void onProviderEnabled(String p) {}
+
+            @Override
+            public void onProviderDisabled(String p) {}
+
+            @Override
+            @SuppressWarnings("deprecation")
+            public void onStatusChanged(String p, int status, Bundle extras) {}
+        };
+        try {
+            lm.requestLocationUpdates(provider, LOCATION_INTERVAL_MS, LOCATION_MIN_METRES, locationListener,
+                    Looper.getMainLooper());
+        } catch (SecurityException | IllegalArgumentException e) {
+            locationListener = null;
+        }
+    }
+
+    private void stopLocationUpdates() {
+        if (locationListener == null) return;
+        LocationManager lm = getSystemService(LocationManager.class);
+        if (lm != null) lm.removeUpdates(locationListener);
+        locationListener = null;
+    }
+
     /** Asks for a current fix so the log has a precise place for the report. */
     @SuppressLint("MissingPermission") // Guarded by the permission check.
     private void logFreshLocation() {
@@ -402,12 +579,14 @@ public class MonitorService extends Service {
             ringtone.setLooping(true);
             ringtone.play();
         }
-        Vibrator v = getSystemService(Vibrator.class);
-        if (v != null && v.hasVibrator()) {
-            v.vibrate(VibrationEffect.createWaveform(new long[] {0, 800, 400, 800, 400, 800, 400, 800}, -1));
-        }
+        vibrate(new long[] {0, 800, 400, 800, 400, 800, 400, 800});
         handler.removeCallbacks(silence);
         handler.postDelayed(silence, SOUND_MS);
+    }
+
+    private void vibrate(long[] pattern) {
+        Vibrator v = getSystemService(Vibrator.class);
+        if (v != null && v.hasVibrator()) v.vibrate(VibrationEffect.createWaveform(pattern, -1));
     }
 
     private void stopSound() {
@@ -430,8 +609,14 @@ public class MonitorService extends Service {
                 NotificationManager.IMPORTANCE_HIGH);
         alerts.setDescription("Signs of a fake cell tower or SMS blaster.");
         alerts.enableVibration(true);
+        NotificationChannel noSim = new NotificationChannel(CH_NOSIM, "Experimental no-SIM alerts",
+                NotificationManager.IMPORTANCE_HIGH);
+        noSim.setDescription("Without a working SIM: the phone switched to a different network operator.");
+        noSim.enableVibration(false); // The service vibrates its own pattern.
+        noSim.setSound(null, null);
         nm.createNotificationChannel(status);
         nm.createNotificationChannel(alerts);
+        nm.createNotificationChannel(noSim);
     }
 
     private Notification statusNotification(String text) {

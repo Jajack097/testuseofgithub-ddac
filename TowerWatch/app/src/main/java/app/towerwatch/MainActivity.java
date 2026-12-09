@@ -27,6 +27,7 @@ import android.widget.Toast;
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 public class MainActivity extends Activity {
@@ -43,6 +44,7 @@ public class MainActivity extends Activity {
     private TextView log;
     private Button startStop;
     private EditText allowedInput;
+    private TextView noSimInfo;
     private String pendingAction;
 
     private final Runnable tick = new Runnable() {
@@ -149,6 +151,33 @@ public class MainActivity extends Activity {
         cbSms.setOnCheckedChangeListener((b, on) -> Prefs.setSmsBurst(this, on));
         root.addView(cbSms);
 
+        root.addView(header("Without a working SIM (experimental)"));
+        root.addView(text("The phone learns which operator it normally listens to without a SIM (about 10 minutes "
+                + "in one network), then alerts if it switches to a different operator for 15 seconds or more. "
+                + "Changing towers within the same operator is ignored.", 13));
+        CheckBox cbNoSim = new CheckBox(this);
+        cbNoSim.setText("Vibrate when the phone switches to a different network operator");
+        cbNoSim.setChecked(Prefs.noSimAlert(this));
+        cbNoSim.setOnCheckedChangeListener((b, on) -> Prefs.setNoSimAlert(this, on));
+        root.addView(cbNoSim);
+        CheckBox cbNoSimSound = new CheckBox(this);
+        cbNoSimSound.setText("Also play the alarm sound");
+        cbNoSimSound.setChecked(Prefs.noSimSound(this));
+        cbNoSimSound.setOnCheckedChangeListener((b, on) -> Prefs.setNoSimSound(this, on));
+        root.addView(cbNoSimSound);
+        noSimInfo = text("", 13);
+        noSimInfo.setTypeface(Typeface.MONOSPACE);
+        root.addView(noSimInfo);
+        root.addView(button("Reset learned networks", v -> {
+            Prefs.resetNoSim(this);
+            if (MonitorService.running) {
+                startService(new Intent(this, MonitorService.class).setAction(MonitorService.ACTION_RESET_NOSIM));
+            }
+            toast("Learning the normal network again.");
+            refresh();
+        }));
+
+        root.addView(header("Expected networks"));
         root.addView(text("Expected networks (leave empty to use your SIM's operator). Example: 502-13, 502-16, 502-19", 13));
         allowedInput = new EditText(this);
         allowedInput.setInputType(InputType.TYPE_CLASS_TEXT);
@@ -196,8 +225,9 @@ public class MainActivity extends Activity {
         if (!s.locationPermission || !s.phonePermission) w.add("• Permissions missing: tap Start monitoring to grant them.");
         if (!s.locationOn) w.add("• Location is off. Android hides cell tower details unless Location is on.");
         if (!s.hasSim) {
-            w.add("• No SIM: alarms are paused. Without a SIM the phone only listens to towers for emergency "
-                    + "calls (often on 2G), which is normal. Insert a working SIM to enable the checks.");
+            w.add("• No SIM: the main alarms are paused. Without a SIM the phone only listens to towers for "
+                    + "emergency calls (often on 2G), which is normal. Insert a working SIM for full checks, or "
+                    + "turn on the experimental no-SIM alert below.");
         } else if (!s.inService()) {
             w.add("• The network has not accepted this SIM (expired, deactivated or no signal), so the phone "
                     + "has emergency service only. Alarms are paused until it registers.");
@@ -208,6 +238,20 @@ public class MainActivity extends Activity {
         }
         warnings.setText(String.join("\n", w));
         warnings.setVisibility(w.isEmpty() ? View.GONE : View.VISIBLE);
+
+        Map<String, Long> learnedMap = Prefs.noSimLearned(this);
+        String learned = NoSimWatch.learned(learnedMap);
+        Set<String> marked = Prefs.noSimMarkedNormal(this);
+        StringBuilder ns = new StringBuilder();
+        if (learned != null) {
+            ns.append("Normal network: ").append(Plmn.pretty(learned)).append(" (learned)");
+        } else {
+            long min = NoSimWatch.progressMs(learnedMap) / 60_000;
+            ns.append("Learning the normal network: ").append(min).append(" of ")
+                    .append(NoSimWatch.LEARN_MS / 60_000).append(" minutes");
+        }
+        if (!marked.isEmpty()) ns.append("\nMarked normal: ").append(Plmn.join(marked));
+        noSimInfo.setText(ns.toString());
 
         startStop.setText(MonitorService.running ? "Stop monitoring" : "Start monitoring");
 
