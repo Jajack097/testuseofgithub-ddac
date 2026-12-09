@@ -30,6 +30,7 @@ import java.util.List;
 import java.util.Set;
 
 public class MainActivity extends Activity {
+    static final String EXTRA_RESUME = "app.towerwatch.RESUME";
     private static final int REQ_PERMS = 1;
     private static final int LOG_LINES_SHOWN = 300;
     private static final int LOG_LINES_SHARED = 1000;
@@ -62,6 +63,21 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         setContentView(buildUi());
+        handleResume(getIntent());
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        handleResume(intent);
+    }
+
+    /** Opened from the "tap to resume" notification after a restart or update. */
+    private void handleResume(Intent intent) {
+        if (intent != null && intent.getBooleanExtra(EXTRA_RESUME, false) && !MonitorService.running) {
+            intent.removeExtra(EXTRA_RESUME);
+            withPermissions(null);
+        }
     }
 
     @Override
@@ -102,6 +118,7 @@ public class MainActivity extends Activity {
 
         startStop = button("Start monitoring", v -> {
             if (MonitorService.running) {
+                Prefs.setWantMonitoring(this, false);
                 stopService(new Intent(this, MonitorService.class));
                 handler.postDelayed(this::refresh, 300);
             } else {
@@ -167,6 +184,7 @@ public class MainActivity extends Activity {
         StringBuilder sb = new StringBuilder();
         sb.append("Monitoring: ").append(MonitorService.running ? "ON" : "OFF").append('\n');
         sb.append("SIM:       ").append(s.hasSim ? Plmn.pretty(s.simPlmn) + " " + s.simName : "none").append('\n');
+        sb.append("Service:   ").append(s.serviceName()).append('\n');
         sb.append("Network:   ").append(s.regPlmn.isEmpty() ? "none" : Plmn.pretty(s.regPlmn))
                 .append(s.regName.isEmpty() ? "" : " \"" + s.regName + "\"").append('\n');
         sb.append("Type:      ").append(Radio.netTypeName(s.netType)).append(s.is2g() ? "  ⚠ 2G" : "").append('\n');
@@ -177,7 +195,13 @@ public class MainActivity extends Activity {
         List<String> w = new ArrayList<>();
         if (!s.locationPermission || !s.phonePermission) w.add("• Permissions missing: tap Start monitoring to grant them.");
         if (!s.locationOn) w.add("• Location is off. Android hides cell tower details unless Location is on.");
-        if (!s.hasSim) w.add("• No SIM: only the 2G check is fully reliable. An active SIM gives the best results.");
+        if (!s.hasSim) {
+            w.add("• No SIM: alarms are paused. Without a SIM the phone only listens to towers for emergency "
+                    + "calls (often on 2G), which is normal. Insert a working SIM to enable the checks.");
+        } else if (!s.inService()) {
+            w.add("• The network has not accepted this SIM (expired, deactivated or no signal), so the phone "
+                    + "has emergency service only. Alarms are paused until it registers.");
+        }
         PowerManager pm = getSystemService(PowerManager.class);
         if (pm != null && !pm.isIgnoringBatteryOptimizations(getPackageName())) {
             w.add("• Battery optimisation is on; Samsung may stop the app in the background.");
