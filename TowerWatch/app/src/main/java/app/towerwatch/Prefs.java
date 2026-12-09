@@ -3,7 +3,6 @@ package app.towerwatch;
 import android.content.Context;
 import android.content.SharedPreferences;
 
-import java.util.Map;
 import java.util.Set;
 
 final class Prefs {
@@ -13,10 +12,8 @@ final class Prefs {
     private static final String KEY_ALARM_2G = "alarm_2g";
     private static final String KEY_SMS = "sms_burst";
     private static final String KEY_WANT = "want_monitoring";
-    private static final String KEY_NOSIM_ALERT = "nosim_alert";
-    private static final String KEY_NOSIM_SOUND = "nosim_sound";
-    private static final String KEY_NOSIM_NORMAL = "nosim_normal";
-    private static final String KEY_NOSIM_LEARNED = "nosim_learned";
+    private static final String KEY_UNFAMILIAR_ALERT = "unfamiliar_alert";
+    private static final String KEY_UNFAMILIAR_SOUND = "unfamiliar_sound";
 
     private static SharedPreferences p(Context c) {
         return c.getSharedPreferences("towerwatch", Context.MODE_PRIVATE);
@@ -56,52 +53,22 @@ final class Prefs {
         p(c).edit().putBoolean(KEY_WANT, v).apply();
     }
 
-    // ---- Experimental no-SIM alert ----
+    // ---- Unfamiliar tower alert (experimental) ----
 
-    static boolean noSimAlert(Context c) {
-        return p(c).getBoolean(KEY_NOSIM_ALERT, false);
+    static boolean unfamiliarAlert(Context c) {
+        return p(c).getBoolean(KEY_UNFAMILIAR_ALERT, true);
     }
 
-    static void setNoSimAlert(Context c, boolean v) {
-        p(c).edit().putBoolean(KEY_NOSIM_ALERT, v).apply();
+    static void setUnfamiliarAlert(Context c, boolean v) {
+        p(c).edit().putBoolean(KEY_UNFAMILIAR_ALERT, v).apply();
     }
 
-    static boolean noSimSound(Context c) {
-        return p(c).getBoolean(KEY_NOSIM_SOUND, false);
+    static boolean unfamiliarSound(Context c) {
+        return p(c).getBoolean(KEY_UNFAMILIAR_SOUND, false);
     }
 
-    static void setNoSimSound(Context c, boolean v) {
-        p(c).edit().putBoolean(KEY_NOSIM_SOUND, v).apply();
-    }
-
-    /** Networks the user tapped "This is normal" on. */
-    static Set<String> noSimMarkedNormal(Context c) {
-        return Plmn.parse(p(c).getString(KEY_NOSIM_NORMAL, ""));
-    }
-
-    static void addNoSimMarkedNormal(Context c, String plmn) {
-        Set<String> s = noSimMarkedNormal(c);
-        s.add(plmn);
-        p(c).edit().putString(KEY_NOSIM_NORMAL, String.join(",", s)).apply();
-    }
-
-    /** Marked-normal networks plus any typed into "Expected networks". */
-    static Set<String> noSimExtraNormal(Context c) {
-        Set<String> s = noSimMarkedNormal(c);
-        s.addAll(Plmn.parse(customAllowed(c)));
-        return s;
-    }
-
-    static Map<String, Long> noSimLearned(Context c) {
-        return NoSimWatch.parse(p(c).getString(KEY_NOSIM_LEARNED, ""));
-    }
-
-    static void setNoSimLearned(Context c, Map<String, Long> m) {
-        p(c).edit().putString(KEY_NOSIM_LEARNED, NoSimWatch.format(m)).apply();
-    }
-
-    static void resetNoSim(Context c) {
-        p(c).edit().remove(KEY_NOSIM_LEARNED).remove(KEY_NOSIM_NORMAL).apply();
+    static void setUnfamiliarSound(Context c, boolean v) {
+        p(c).edit().putBoolean(KEY_UNFAMILIAR_SOUND, v).apply();
     }
 
     /** The networks this phone is expected to be on. Empty when there is no SIM and nothing typed in. */
