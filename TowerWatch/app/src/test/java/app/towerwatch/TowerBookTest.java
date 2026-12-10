@@ -37,6 +37,25 @@ public class TowerBookTest {
     }
 
     @Test
+    public void clearsSuspects() {
+        TowerBook b = new TowerBook();
+        see(b, "50213", 21167, 26131);
+        see(b, "50212", 2189, 24871);
+        b.setFlag(TowerBook.towerKey("50213", 2, 21167, 26131), TowerBook.SUSPECT);
+        b.setFlag(TowerBook.towerKey("50212", 2, 2189, 24871), TowerBook.TRUSTED);
+        assertEquals(1, b.clearSuspects());
+        assertEquals(TowerBook.NORMAL, b.get(TowerBook.towerKey("50213", 2, 21167, 26131)).flag);
+        assertEquals(TowerBook.TRUSTED, b.get(TowerBook.towerKey("50212", 2, 2189, 24871)).flag);
+        assertEquals(0, b.clearSuspects());
+    }
+
+    @Test
+    public void sightingCarriesGeneration() {
+        TowerBook b = new TowerBook();
+        assertEquals(4, b.observe("502153", 4, 15030, 28350763, 0, Double.NaN, Double.NaN).generation);
+    }
+
+    @Test
     public void areaCodesAreSeparatePerGeneration() {
         TowerBook b = new TowerBook();
         b.observe("50213", 2, 100, 1, 0, Double.NaN, Double.NaN);

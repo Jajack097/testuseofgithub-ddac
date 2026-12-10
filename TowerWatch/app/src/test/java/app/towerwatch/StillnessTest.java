@@ -48,6 +48,15 @@ public class StillnessTest {
     }
 
     @Test
+    public void remembersNewestFixTime() {
+        Stillness s = new Stillness();
+        assertEquals(-1, s.lastFixAt());
+        s.onFix(LAT, LON, 30, 5_000);
+        s.onFix(LAT, LON, 30, 3_000); // An older fix arriving late does not move it back.
+        assertEquals(5_000, s.lastFixAt());
+    }
+
+    @Test
     public void distanceIsRoughlyRight() {
         double d = Stillness.distanceM(LAT, LON, LAT + STEP_111M, LON);
         assertEquals(111, d, 2);

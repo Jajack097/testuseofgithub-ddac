@@ -31,6 +31,11 @@ final class Stillness {
         lastFix = Math.max(lastFix, time);
     }
 
+    /** Time of the newest usable fix, or -1 if none yet. */
+    long lastFixAt() {
+        return lastFix;
+    }
+
     /** How long the phone has been within {@link #RADIUS_M} of one spot, or -1 if unknown. */
     long stillForMs(long now) {
         if (lastFix < 0 || now - lastFix > STALE_MS) return -1;

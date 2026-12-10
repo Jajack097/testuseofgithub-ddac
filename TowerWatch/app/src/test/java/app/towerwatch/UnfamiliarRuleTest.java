@@ -22,8 +22,13 @@ public class UnfamiliarRuleTest {
 
     /** Uses one tower for {@code seconds}, readings every 10 s; returns the first non-NONE event. */
     private UnfamiliarRule.Event use(String plmn, long area, long cell, long stillMs, long learnedMs, int seconds) {
-        TowerBook.Sighting s = book.observe(plmn, 2, area, cell, now, Double.NaN, Double.NaN);
-        String key = TowerBook.towerKey(plmn, 2, area, cell);
+        return use(2, plmn, area, cell, stillMs, learnedMs, seconds);
+    }
+
+    private UnfamiliarRule.Event use(int gen, String plmn, long area, long cell, long stillMs, long learnedMs,
+            int seconds) {
+        TowerBook.Sighting s = book.observe(plmn, gen, area, cell, now, Double.NaN, Double.NaN);
+        String key = TowerBook.towerKey(plmn, gen, area, cell);
         UnfamiliarRule.Event result = UnfamiliarRule.Event.NONE;
         for (int i = 0; i <= seconds / 10; i++, now += 10_000) {
             UnfamiliarRule.Event e = rule.update(key, s, stillMs + i * 10_000L, learnedMs, now);
@@ -102,6 +107,45 @@ public class UnfamiliarRuleTest {
         use("50213", 21167, 26131, 20 * MIN, WARM, 10);
         // Back on it: still judged as new, from its first sighting.
         assertEquals(UnfamiliarRule.Event.ALERT, use("50212", 9999, 1, 20 * MIN, WARM, 60));
+    }
+
+    @Test
+    public void new4gAreaWhileStillIsOnlyNoted() {
+        learnHome();
+        assertEquals(UnfamiliarRule.Event.NOTE, use(4, "502153", 15030, 28350763, 20 * MIN, WARM, 60));
+    }
+
+    @Test
+    public void warmUpIsAFullDay() {
+        assertEquals(24 * 60 * MIN, UnfamiliarRule.WARMUP_MS);
+    }
+
+    /**
+     * Version 1.3's false alerts on the morning of 2026-12-10: the phone stayed on Maxis 2G area 2189
+     * at home all night (about 10 hours of learning), then in the morning used the home Celcom 2G
+     * tower and two 4G networks. Version 1.4 must stay quiet.
+     */
+    @Test
+    public void replayOfFirstMorningGivesNoAlerts() {
+        long night = 10 * 60 * MIN;
+        use("50212", 2189, 24871, 0, 0, 60);
+        use("50212", 2189, 56883, 0, 0, 60);
+        use("50212", 2189, 56881, 0, 0, 60);
+        use("50212", 2189, 24873, 0, 0, 60);
+        long still = 586 * MIN;
+        assertEquals(UnfamiliarRule.Event.NONE, use("50213", 21167, 26131, still, night, 60));
+        assertEquals(UnfamiliarRule.Event.NONE, use(4, "502153", 15030, 28350763, still, night, 60));
+        assertEquals(UnfamiliarRule.Event.NONE, use(4, "50212", 15101, 68359693, still, night, 60));
+    }
+
+    /** The same morning once a full day has been learned: the 4G towers are only noted. */
+    @Test
+    public void sameMorningAfterAFullDayOnlyNotes4g() {
+        learnHome(); // Includes the home Celcom tower, seen during the day.
+        long still = 586 * MIN;
+        assertEquals(UnfamiliarRule.Event.NONE, use("50213", 21167, 26131, still, WARM, 60));
+        assertEquals(UnfamiliarRule.Event.NOTE, use(4, "502153", 15030, 28350763, still, WARM, 60));
+        assertEquals(UnfamiliarRule.Event.NOTE, use(4, "50212", 15101, 68359693, still, WARM, 60));
     }
 
     /** The towers from the user's walk on 2026-12-09 (S10e, no SIM): moving, so no alerts. */

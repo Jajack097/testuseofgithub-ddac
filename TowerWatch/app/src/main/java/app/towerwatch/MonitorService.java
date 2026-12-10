@@ -83,6 +83,8 @@ public class MonitorService extends Service {
     private static final long SAVE_BOOK_MS = 2 * 60_000;
     private static final long MAX_LEARN_STEP_MS = 60_000;
     private static final long LOCATION_INTERVAL_MS = 60_000;
+    /** With no fix for this long, actively ask for one (GPS as a fallback). */
+    private static final long FIX_STALE_MS = 2 * 60_000;
 
     static volatile boolean running;
     /** Summary of the known-towers check for the main screen. */
@@ -104,6 +106,7 @@ public class MonitorService extends Service {
     private long lastLearnTick = -1;
     private long lastBookSave;
     private long lastHeartbeat;
+    private long lastFixRequest = -FIX_STALE_MS;
     private LocationListener locationListener;
     private final Set<String> activeAlerts = new HashSet<>();
     private final Map<String, Long> seenNeighbours = new HashMap<>();
@@ -223,7 +226,14 @@ public class MonitorService extends Service {
         registerTelephony();
         registerSms();
         startLocationUpdates();
-        book();
+        if (!Prefs.cleared13Suspects(this)) {
+            int n = book().clearSuspects();
+            Prefs.setCleared13Suspects(this);
+            if (n > 0) {
+                saveBook();
+                EventLog.add(this, "INFO", "Cleared " + n + " suspicious mark(s) left by version 1.3's false alerts.");
+            }
+        }
         lastBookSave = SystemClock.elapsedRealtime();
         lastHeartbeat = SystemClock.elapsedRealtime();
 
@@ -358,6 +368,7 @@ public class MonitorService extends Service {
             EventLog.add(this, "INFO", "Now on: " + now + tag + (where.isEmpty() ? "" : " @ " + where));
             updateStatus(now);
         }
+        requestFixIfStale(t);
         checkUnfamiliar(key, now, t);
 
         // Without a SIM, or with a SIM the network rejects (expired, deactivated), the phone only
@@ -416,9 +427,9 @@ public class MonitorService extends Service {
             String title = again ? "Suspicious tower is back" : "Unfamiliar tower";
             String detail = again
                     ? "The phone is using tower " + describeKey(key) + " again, which raised an alert before."
-                    : "After " + (still / 60_000) + " min in one place, the phone switched to tower " + describeKey(key)
-                            + ": never seen before, in an area code " + operatorOf(key)
-                            + " has not used around you. Fake towers look like this.";
+                    : "After " + (still / 60_000) + " min in one place, the phone switched to 2G tower "
+                            + describeKey(key) + ": never seen before, in an area code " + operatorOf(key)
+                            + " has not used around you. SMS blasters look like this.";
             detail += " Now on: " + now;
             if (Prefs.unfamiliarAlert(this)) {
                 raiseUnfamiliar(key, title, detail);
@@ -426,7 +437,8 @@ public class MonitorService extends Service {
                 EventLog.add(this, "WARN", title + " (alert is off). " + detail);
             }
         } else if (ev == UnfamiliarRule.Event.NOTE) {
-            EventLog.add(this, "WARN", "New tower while staying in one place (known area code): " + describeKey(key) + ".");
+            EventLog.add(this, "WARN", "New tower while staying in one place: " + describeKey(key)
+                    + (sighting.newArea || sighting.newOperator ? " (new area code, but not 2G)" : " (known area code)") + ".");
         }
 
         if (t - lastBookSave >= SAVE_BOOK_MS && book().isDirty()) {
@@ -442,7 +454,8 @@ public class MonitorService extends Service {
         long learnedMin = b.learnedMs() / 60_000;
         long warmMin = UnfamiliarRule.WARMUP_MS / 60_000;
         sb.append("Known towers: ").append(b.size());
-        sb.append(learnedMin < warmMin ? " (learning " + learnedMin + " of " + warmMin + " min)" : "");
+        sb.append(learnedMin < warmMin ? " (learning " + learnedMin / 60 + "h " + learnedMin % 60 + "m of "
+                + warmMin / 60 + "h; no alerts yet)" : "");
         for (Map.Entry<String, Set<Long>> e : b.areasByOperator().entrySet()) {
             sb.append("\n  ").append(Plmn.pretty(e.getKey())).append(" areas: ");
             List<String> codes = new ArrayList<>();
@@ -681,6 +694,57 @@ public class MonitorService extends Service {
         }
     }
 
+    /**
+     * Field logs showed location updates pausing for 20 to 30 minutes while out, which left
+     * "staying still" unknown. When the newest fix is stale, ask for one now: the usual provider
+     * first, then GPS if that gives nothing.
+     */
+    @SuppressLint("MissingPermission") // Guarded by the permission check.
+    private void requestFixIfStale(long t) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R
+                || !Radio.granted(this, Manifest.permission.ACCESS_FINE_LOCATION)) return;
+        long last = stillness.lastFixAt();
+        if ((last >= 0 && t - last < FIX_STALE_MS) || t - lastFixRequest < FIX_STALE_MS) return;
+        lastFixRequest = t;
+        LocationManager lm = getSystemService(LocationManager.class);
+        if (lm == null || !lm.isLocationEnabled()) return;
+        String first = null;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && lm.hasProvider(LocationManager.FUSED_PROVIDER)
+                && lm.isProviderEnabled(LocationManager.FUSED_PROVIDER)) {
+            first = LocationManager.FUSED_PROVIDER;
+        } else if (lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
+            first = LocationManager.NETWORK_PROVIDER;
+        }
+        boolean gps = lm.isProviderEnabled(LocationManager.GPS_PROVIDER);
+        try {
+            if (first != null) {
+                lm.getCurrentLocation(first, null, getMainExecutor(), loc -> {
+                    if (loc != null) {
+                        feedStillness(loc);
+                    } else if (gps) {
+                        requestGpsFix(lm);
+                    }
+                });
+            } else if (gps) {
+                requestGpsFix(lm);
+            }
+        } catch (SecurityException | IllegalArgumentException ignored) {
+            // Movement stays unknown; no unfamiliar-tower alerts until a fix arrives.
+        }
+    }
+
+    @SuppressLint("MissingPermission") // Only called after the permission check.
+    private void requestGpsFix(LocationManager lm) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return;
+        try {
+            lm.getCurrentLocation(LocationManager.GPS_PROVIDER, null, getMainExecutor(), loc -> {
+                if (loc != null) feedStillness(loc);
+            });
+        } catch (SecurityException | IllegalArgumentException ignored) {
+            // No fix this time.
+        }
+    }
+
     private void feedStillness(Location l) {
         stillness.onFix(l.getLatitude(), l.getLongitude(), l.hasAccuracy() ? l.getAccuracy() : Stillness.MAX_ACCURACY_M,
                 l.getElapsedRealtimeNanos() / 1_000_000L);
@@ -704,7 +768,10 @@ public class MonitorService extends Service {
                 ? LocationManager.GPS_PROVIDER : LocationManager.NETWORK_PROVIDER;
         try {
             lm.getCurrentLocation(provider, null, getMainExecutor(), loc -> {
-                if (loc != null) EventLog.add(this, "INFO", "Location at alert: " + Radio.formatLocation(loc));
+                if (loc != null) {
+                    feedStillness(loc);
+                    EventLog.add(this, "INFO", "Location at alert: " + Radio.formatLocation(loc));
+                }
             });
         } catch (SecurityException | IllegalArgumentException ignored) {
             // The last known location was already logged.

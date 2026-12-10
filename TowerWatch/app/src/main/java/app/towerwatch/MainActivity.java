@@ -152,10 +152,10 @@ public class MainActivity extends Activity {
 
         root.addView(header("Unfamiliar tower alert (experimental)"));
         root.addView(text("Tower Watch remembers every tower the phone uses. Once you have stayed in one place for "
-                + "5 minutes (a shop, home), it alerts if the phone switches to a tower it has never seen, in an "
-                + "area code that operator has not used around you. Fake towers look like this. New towers while "
-                + "you travel are normal and are just remembered. Works with or without a SIM; alerts start after "
-                + "an hour of learning.", 13));
+                + "5 minutes (a shop, home), it alerts if the phone switches to a 2G tower it has never seen, in an "
+                + "area code that operator has not used around you. SMS blasters look like this. New towers while "
+                + "you travel, and new 4G/5G towers, are just remembered. Works with or without a SIM; alerts start "
+                + "after a full day of learning.", 13));
         CheckBox cbUnfamiliar = new CheckBox(this);
         cbUnfamiliar.setText("Vibrate on an unfamiliar tower");
         cbUnfamiliar.setChecked(Prefs.unfamiliarAlert(this));

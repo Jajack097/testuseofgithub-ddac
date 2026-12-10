@@ -18,6 +18,7 @@ public class PlmnTest {
     public void prettyNamesMalaysianOperators() {
         assertEquals("502-12 Maxis", Plmn.pretty("50212"));
         assertEquals("502-16 CelcomDigi (Digi)", Plmn.pretty("50216"));
+        assertEquals("502-153 unifi Mobile", Plmn.pretty("502153"));
         assertEquals("unknown", Plmn.pretty(null));
     }
 

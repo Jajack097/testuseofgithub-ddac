@@ -49,13 +49,16 @@ final class TowerBook {
         final boolean newOperator;
         final int flag;
         final int timesBefore;
+        /** 2, 3, 4 or 5 (2G to 5G). */
+        final int generation;
 
-        Sighting(boolean newTower, boolean newArea, boolean newOperator, int flag, int timesBefore) {
+        Sighting(boolean newTower, boolean newArea, boolean newOperator, int flag, int timesBefore, int generation) {
             this.newTower = newTower;
             this.newArea = newArea;
             this.newOperator = newOperator;
             this.flag = flag;
             this.timesBefore = timesBefore;
+            this.generation = generation;
         }
     }
 
@@ -81,7 +84,7 @@ final class TowerBook {
         String areaKey = areaKey(plmn, generation, area);
         Tower t = towers.get(key);
         Sighting s = new Sighting(t == null, !areas.contains(areaKey), !operators.contains(plmn),
-                t == null ? NORMAL : t.flag, t == null ? 0 : t.times);
+                t == null ? NORMAL : t.flag, t == null ? 0 : t.times, generation);
         if (t == null) {
             t = new Tower(key);
             t.firstSeen = nowWall;
@@ -108,6 +111,19 @@ final class TowerBook {
             t.flag = flag;
             dirty = true;
         }
+    }
+
+    /** Turns every suspicious tower back to normal; returns how many changed. */
+    int clearSuspects() {
+        int n = 0;
+        for (Tower t : towers.values()) {
+            if (t.flag == SUSPECT) {
+                t.flag = NORMAL;
+                n++;
+            }
+        }
+        if (n > 0) dirty = true;
+        return n;
     }
 
     /** Monitoring time spent learning, capped by the caller per step. */

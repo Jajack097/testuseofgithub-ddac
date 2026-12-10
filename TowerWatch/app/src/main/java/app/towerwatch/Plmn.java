@@ -23,6 +23,8 @@ final class Plmn {
         NAMES.put("50219", "CelcomDigi (Celcom)");
         NAMES.put("50216", "CelcomDigi (Digi)");
         NAMES.put("50218", "U Mobile");
+        NAMES.put("502152", "Yes");
+        NAMES.put("502153", "unifi Mobile");
     }
 
     /** "50212" -> "502-12 Maxis". */
