@@ -25,17 +25,20 @@ one it has **never seen**, usually with an **area code** the operator does not
 use nearby, since a new area code is what makes phones register with it.
 
 Once you have stayed in one place for **5 minutes** (location within about
-250 m), the app vibrates if the phone switches to a never-seen tower in a
-never-seen area code for 15 seconds or more. A never-seen tower in a known area
-code is only logged. While you travel, new towers are normal and are just
-remembered. Alerts start after an hour of learning. A tower that alerted comes
-back as "suspicious" if it is seen again; tap **This is normal** on the
-notification to trust it. **Forget known towers** starts over.
+250 m), the app vibrates if the phone switches to a never-seen **2G** tower in a
+never-seen area code for 15 seconds or more. SMS blasters are 2G, because 2G
+lets a tower skip proving it is genuine. A never-seen tower in a known area code,
+or a new 4G/5G tower, is only logged. While you travel, new towers are normal
+and are just remembered. Alerts start after a **full day** of learning, so your
+home and daily routine are known first. A tower that alerted comes back as
+"suspicious" if it is seen again; tap **This is normal** on the notification to
+trust it. **Forget known towers** starts over.
 
 This works with or without a SIM, but it needs Location to tell whether you are
 staying still, and it cannot catch a fake tower that copies a tower already
 known. Tower Watch asks the modem for a fresh scan every 10 seconds, also with
-the screen off.
+the screen off, and asks for a fresh location (GPS as a fallback) whenever the
+last one is more than 2 minutes old.
 
 ### Log
 

@@ -9,10 +9,11 @@ import java.util.Map;
  *
  * <ul>
  *   <li><b>ALERT</b>: the phone has been still for {@link #STILL_MS} (in a shop, at home) and then
- *       switches to a tower it has never used, in an area code (or operator) it has never seen.
- *       Fake towers use a new area code so phones register with them. Also when a tower that
- *       raised an alert before (and was not marked normal) comes back.
- *   <li><b>NOTE</b> (log only): a never-used tower in a known area code while still.
+ *       switches to a <b>2G</b> tower it has never used, in an area code (or operator) it has never
+ *       seen. SMS blasters are 2G, and use a new area code so phones register with them. Also when
+ *       a tower that raised an alert before (and was not marked normal) comes back.
+ *   <li><b>NOTE</b> (log only): a never-used tower in a known area code while still, or a
+ *       never-used 4G/5G tower in a new area code (field logs showed those are usually real).
  *   <li>While moving, new towers are normal and only get learned.
  * </ul>
  *
@@ -22,7 +23,11 @@ import java.util.Map;
 final class UnfamiliarRule {
     static final long CONFIRM_MS = 15_000L;
     static final long STILL_MS = 5 * 60_000L;
-    static final long WARMUP_MS = 60 * 60_000L;
+    /**
+     * A full day, so home and the daily routine are learned first. One night was not enough: the
+     * phone stayed on one tower family all night and used others in the morning.
+     */
+    static final long WARMUP_MS = 24 * 60 * 60_000L;
     /** Remembers how new a tower was when first seen, so a brief flicker away does not hide it. */
     private static final long NOVELTY_MEMORY_MS = 30 * 60_000L;
 
@@ -77,7 +82,7 @@ final class UnfamiliarRule {
         if (s.flag == TowerBook.TRUSTED) return Event.NONE;
         if (s.flag == TowerBook.SUSPECT) return Event.ALERT;
         if (learnedMs < WARMUP_MS || first.stillMs < STILL_MS) return Event.NONE;
-        if (s.newArea || s.newOperator) return Event.ALERT;
+        if (s.newArea || s.newOperator) return s.generation == 2 ? Event.ALERT : Event.NOTE;
         if (s.newTower) return Event.NOTE;
         return Event.NONE;
     }

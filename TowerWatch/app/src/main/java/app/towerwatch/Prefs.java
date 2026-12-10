@@ -14,6 +14,7 @@ final class Prefs {
     private static final String KEY_WANT = "want_monitoring";
     private static final String KEY_UNFAMILIAR_ALERT = "unfamiliar_alert";
     private static final String KEY_UNFAMILIAR_SOUND = "unfamiliar_sound";
+    private static final String KEY_CLEARED_13_SUSPECTS = "cleared_1_3_suspects";
 
     private static SharedPreferences p(Context c) {
         return c.getSharedPreferences("towerwatch", Context.MODE_PRIVATE);
@@ -61,6 +62,15 @@ final class Prefs {
 
     static void setUnfamiliarAlert(Context c, boolean v) {
         p(c).edit().putBoolean(KEY_UNFAMILIAR_ALERT, v).apply();
+    }
+
+    /** Version 1.4 clears the suspicious marks left by 1.3's false alerts, once. */
+    static boolean cleared13Suspects(Context c) {
+        return p(c).getBoolean(KEY_CLEARED_13_SUSPECTS, false);
+    }
+
+    static void setCleared13Suspects(Context c) {
+        p(c).edit().putBoolean(KEY_CLEARED_13_SUSPECTS, true).apply();
     }
 
     static boolean unfamiliarSound(Context c) {
