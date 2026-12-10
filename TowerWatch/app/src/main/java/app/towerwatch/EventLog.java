@@ -24,6 +24,15 @@ final class EventLog {
     static synchronized void add(Context c, String level, String message) {
         String ts = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(new Date());
         String line = ts + "  " + level + "  " + message.replace('\n', ' ');
+        if (Prefs.archiveOn(c)) {
+            if (!Prefs.archiveSeeded(c)) {
+                // First time the archive is used: copy what the log already holds, then carry on.
+                Prefs.setArchiveSeeded(c);
+                List<String> old = read(c);
+                if (!old.isEmpty()) Archive.write(c, old);
+            }
+            Archive.add(c, line);
+        }
         File f = file(c);
         try (FileWriter w = new FileWriter(f, true)) {
             w.write(line);
