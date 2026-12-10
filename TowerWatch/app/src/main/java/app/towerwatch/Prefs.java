@@ -15,6 +15,8 @@ final class Prefs {
     private static final String KEY_UNFAMILIAR_ALERT = "unfamiliar_alert";
     private static final String KEY_UNFAMILIAR_SOUND = "unfamiliar_sound";
     private static final String KEY_CLEARED_13_SUSPECTS = "cleared_1_3_suspects";
+    private static final String KEY_ARCHIVE = "archive_on";
+    private static final String KEY_ARCHIVE_SEEDED = "archive_seeded";
 
     private static SharedPreferences p(Context c) {
         return c.getSharedPreferences("towerwatch", Context.MODE_PRIVATE);
@@ -79,6 +81,25 @@ final class Prefs {
 
     static void setUnfamiliarSound(Context c, boolean v) {
         p(c).edit().putBoolean(KEY_UNFAMILIAR_SOUND, v).apply();
+    }
+
+    // ---- Log archive (Documents/TowerWatch) ----
+
+    static boolean archiveOn(Context c) {
+        return p(c).getBoolean(KEY_ARCHIVE, true);
+    }
+
+    static void setArchiveOn(Context c, boolean v) {
+        p(c).edit().putBoolean(KEY_ARCHIVE, v).apply();
+    }
+
+    /** Whether the log that existed before the archive was first used has been copied into it. */
+    static boolean archiveSeeded(Context c) {
+        return p(c).getBoolean(KEY_ARCHIVE_SEEDED, false);
+    }
+
+    static void setArchiveSeeded(Context c) {
+        p(c).edit().putBoolean(KEY_ARCHIVE_SEEDED, true).apply();
     }
 
     /** The networks this phone is expected to be on. Empty when there is no SIM and nothing typed in. */

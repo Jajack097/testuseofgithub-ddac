@@ -50,6 +50,27 @@ shows that monitoring kept running with the screen off.
 Each alert is written to an event log with the time, the network code, the
 cell ID and the phone's location, ready to share with MCMC or your operator.
 
+The app's own log keeps about the last 2,000 lines (at most 512 KB). **Share
+log** sends the newest 1,000 lines as text; **Export full log** sends the whole
+log as a `.txt` file.
+
+### Log archive
+
+Every log line is also saved to the phone's shared storage, in
+`Documents/TowerWatch/` (open it with **My Files** › Documents):
+
+| File | Contents |
+|---|---|
+| `towerwatch-2026-12.txt` | Every line from that month; a new file each month |
+| `alerts.txt` | Only the ALERT and WARN lines, handy as evidence for a report |
+
+These files are never trimmed, **Clear log** does not touch them, and they stay
+if Tower Watch is uninstalled. A month takes roughly 1–3 MB. The first time the
+archive is used, the existing log is copied into it. If the app is uninstalled
+and installed again, it can no longer add to its old files, so it starts new
+ones next to them (for example `towerwatch-2026-12 (1).txt`). Turn it off with
+**Keep the monthly archive**.
+
 ## Limits
 
 Normal Android apps cannot see the raw signalling between phone and tower, so

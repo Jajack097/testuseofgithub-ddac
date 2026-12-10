@@ -3,6 +3,7 @@ package app.towerwatch;
 import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.Activity;
+import android.content.ClipData;
 import android.content.Intent;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -24,9 +25,15 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.io.File;
+import java.io.FileWriter;
+import java.io.IOException;
 import java.lang.ref.WeakReference;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 
 public class MainActivity extends Activity {
@@ -44,6 +51,7 @@ public class MainActivity extends Activity {
     private Button startStop;
     private EditText allowedInput;
     private TextView towerInfo;
+    private TextView archiveInfo;
     private String pendingAction;
 
     private final Runnable tick = new Runnable() {
@@ -192,9 +200,29 @@ public class MainActivity extends Activity {
         }));
         root.addView(button("Allow running in background (battery settings)", v -> openBatterySettings()));
 
+        root.addView(header("Log archive"));
+        root.addView(text("Every log line is also saved to the phone's Documents/TowerWatch folder: one file per "
+                + "month (towerwatch-2026-12.txt) and alerts.txt with only the ALERT and WARN lines. These are "
+                + "never trimmed, are kept if Tower Watch is uninstalled, and can be opened or shared from the "
+                + "My Files app. Clear log below does not touch them.", 13));
+        CheckBox cbArchive = new CheckBox(this);
+        cbArchive.setText("Keep the monthly archive");
+        cbArchive.setChecked(Prefs.archiveOn(this));
+        cbArchive.setOnCheckedChangeListener((b, on) -> {
+            Prefs.setArchiveOn(this, on);
+            refresh();
+        });
+        root.addView(cbArchive);
+        archiveInfo = text("", 13);
+        archiveInfo.setTypeface(Typeface.MONOSPACE);
+        root.addView(archiveInfo);
+
         root.addView(header("Event log (newest first)"));
+        root.addView(text("The app keeps about the last 2,000 lines. Share log sends the newest "
+                + LOG_LINES_SHARED + " as text; Export full log sends all of it as a file.", 13));
         LinearLayout logRow = new LinearLayout(this);
         logRow.addView(button("Share log", v -> shareLog()), weight());
+        logRow.addView(button("Export full log", v -> exportLog()), weight());
         logRow.addView(button("Clear log", v -> EventLog.clear(this)), weight());
         root.addView(logRow);
 
@@ -243,6 +271,8 @@ public class MainActivity extends Activity {
 
         String ts = MonitorService.towerStatus;
         towerInfo.setText(MonitorService.running && !ts.isEmpty() ? ts : "Start monitoring to see known towers.");
+
+        archiveInfo.setText(Archive.status(this));
 
         startStop.setText(MonitorService.running ? "Stop monitoring" : "Start monitoring");
 
@@ -328,6 +358,44 @@ public class MainActivity extends Activity {
                 .putExtra(Intent.EXTRA_SUBJECT, "Tower Watch log")
                 .putExtra(Intent.EXTRA_TEXT, String.join("\n", tail));
         startActivity(Intent.createChooser(send, "Share log"));
+    }
+
+    /** Shares the whole log as a .txt file (too big to send as text). */
+    private void exportLog() {
+        List<String> lines = EventLog.read(this);
+        if (lines.isEmpty()) {
+            toast("The log is empty.");
+            return;
+        }
+        File dir = new File(getCacheDir(), LogProvider.EXPORT_DIR);
+        File[] old = dir.listFiles();
+        if (old != null) {
+            for (File f : old) {
+                //noinspection ResultOfMethodCallIgnored
+                f.delete();
+            }
+        }
+        //noinspection ResultOfMethodCallIgnored
+        dir.mkdirs();
+        String stamp = new SimpleDateFormat("yyyy-MM-dd-HHmm", Locale.US).format(new Date());
+        File out = new File(dir, "towerwatch-log-" + stamp + ".txt");
+        try (FileWriter w = new FileWriter(out, false)) {
+            for (String l : lines) {
+                w.write(l);
+                w.write('\n');
+            }
+        } catch (IOException e) {
+            toast("Could not export the log: " + e.getMessage());
+            return;
+        }
+        Uri uri = LogProvider.uriFor(out);
+        Intent send = new Intent(Intent.ACTION_SEND)
+                .setType("text/plain")
+                .putExtra(Intent.EXTRA_SUBJECT, "Tower Watch log (" + lines.size() + " lines)")
+                .putExtra(Intent.EXTRA_STREAM, uri)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        send.setClipData(ClipData.newRawUri(out.getName(), uri));
+        startActivity(Intent.createChooser(send, "Export full log"));
     }
 
     // ---- Helpers ------------------------------------------------------------------------------
