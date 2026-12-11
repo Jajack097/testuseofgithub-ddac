@@ -28,7 +28,8 @@ Once you have stayed in one place for **5 minutes** (location within about
 250 m), the app vibrates if the phone switches to a never-seen **2G** tower in a
 never-seen area code for 15 seconds or more. SMS blasters are 2G, because 2G
 lets a tower skip proving it is genuine. A never-seen tower in a known area code,
-or a new 4G/5G tower, is only logged. While you travel, new towers are normal
+or a new 4G/5G tower, is only logged as a `NOTE` line (no
+vibration, and not copied to `alerts.txt`). While you travel, new towers are normal
 and are just remembered. Alerts start after a **full day** of learning, so your
 home and daily routine are known first. A tower that alerted comes back as
 "suspicious" if it is seen again; tap **This is normal** on the notification to
