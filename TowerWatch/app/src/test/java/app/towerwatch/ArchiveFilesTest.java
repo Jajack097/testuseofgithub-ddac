@@ -36,6 +36,7 @@ public class ArchiveFilesTest {
         assertTrue(ArchiveFiles.isAlert(ALERT));
         assertTrue(ArchiveFiles.isAlert(WARN));
         assertFalse(ArchiveFiles.isAlert(INFO));
+        assertFalse(ArchiveFiles.isAlert("2026-12-12 01:05:45  NOTE  New tower while staying in one place: x"));
         assertFalse(ArchiveFiles.isAlert("2026-12-10 08:00:00  INFO  ALERT in the text"));
     }
 

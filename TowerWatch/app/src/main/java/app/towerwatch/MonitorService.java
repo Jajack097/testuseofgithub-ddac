@@ -437,7 +437,7 @@ public class MonitorService extends Service {
                 EventLog.add(this, "WARN", title + " (alert is off). " + detail);
             }
         } else if (ev == UnfamiliarRule.Event.NOTE) {
-            EventLog.add(this, "WARN", "New tower while staying in one place: " + describeKey(key)
+            EventLog.add(this, "NOTE", "New tower while staying in one place: " + describeKey(key)
                     + (sighting.newArea || sighting.newOperator ? " (new area code, but not 2G)" : " (known area code)") + ".");
         }
 
